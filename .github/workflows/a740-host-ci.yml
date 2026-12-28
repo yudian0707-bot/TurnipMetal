@@ -25,9 +25,11 @@ jobs:
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
             bison build-essential ccache clang cmake flex g++-14 glslang-tools \
-            libssl-dev lld meson ninja-build patch pkg-config python3 \
-            python3-mako python3-packaging python3-yaml zlib1g-dev
+            libssl-dev lld ninja-build patch pkg-config python3 \
+            python3-mako python3-packaging python3-pip python3-yaml zlib1g-dev
+          sudo python3 -m pip install --break-system-packages -q 'meson>=1.7.0'
           sudo update-alternatives --install /usr/bin/c++ c++ /usr/bin/g++-14 100
+          meson --version
           c++ --version
           cc --version
 

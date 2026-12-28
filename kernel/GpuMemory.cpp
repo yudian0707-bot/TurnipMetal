@@ -100,8 +100,8 @@ IOReturn GpuMemory::allocate(size_t bytes,unsigned bits,bool contiguous)
     if(!mapping_ || uintptr_t(mapping_)%cpu) {release();return kIOReturnUnsupported;}
     status=lookUpBacking(buffer_,contiguous,cpu);
     if(!status) {
-        memset(mapping_,0,backing_);
-        status=GpuCacheMaintain(mapping_,backing_,GpuCacheClean);
+        memset(mapping_,0,backing_bytes_);
+        status=GpuCacheMaintain(mapping_,backing_bytes_,GpuCacheClean);
     }
     if(status)release();
     return status;

@@ -27,7 +27,7 @@ LINKER = '/opt/apple-toolchain/bin/aarch64-apple-darwin-ld'
 OPTIONS = ('gallium-drivers= vulkan-drivers=freedreno platforms= glx=disabled egl=disabled gbm=disabled opengl=false gles1=disabled '
            'gles2=disabled llvm=disabled shared-glapi=disabled xmlconfig=disabled shader-cache=disabled tools= build-tests=false '
            'video-codecs= vulkan-layers= libunwind=disabled lmsensors=disabled valgrind=disabled expat=disabled zstd=disabled '
-           'display-info=disabled xlib-lease=disabled default_library=static').split()
+           'display-info=disabled xlib-lease=disabled spirv-tools=disabled default_library=static').split()
 LIBRARY = 'src/freedreno/vulkan/libvulkan_freedreno.a'
 # The generated tables that name every function a driver might have.
 TABLES = ('tu_entrypoints.cc', 'vk_common_entrypoints.c', 'vk_cmd_enqueue_entrypoints.c', 'wsi_common_entrypoints.c')

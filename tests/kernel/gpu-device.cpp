@@ -45,8 +45,9 @@ static void closing()
     const auto q=a.queue();
     const GpuBoCreated b=a.bo(4*Page);
     const uint64_t physical=rig.reach(b.iova);
+    const GpuIb cmd=a.ib(1);
     const size_t resident=ram.resident();
-    a.submit(q.handle,{{a.ib(1)}});
+    a.submit(q.handle,{{cmd}});
     CHECK(!rig.device.closeHandle(a.c,b.handle));
     rig.settle();
     CHECK(rig.reach(b.iova)==physical);                /* the job may be using it */

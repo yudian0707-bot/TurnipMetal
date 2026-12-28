@@ -29,6 +29,7 @@ public:
     std::map<uint32_t, uint32_t> registers;
     uint32_t passes = CP_SET_DRAW_STATE__0_GMEM;       // whose draw states to run
     uint32_t renderMode = 0;
+    bool filterRenderMode = false;
 
 private:
     static const uint32_t *words(uint64_t iova, uint32_t dwords) {
@@ -87,7 +88,7 @@ private:
             const uint32_t predicate = (condition & CP_COND_REG_EXEC_0_PRED_BIT__MASK) >> CP_COND_REG_EXEC_0_PRED_BIT__SHIFT;
             return off >> predicate & 1;
         }
-        if (mode == CP_COND_REG_EXEC_0_MODE(RENDER_MODE)) {
+        if (filterRenderMode && mode == CP_COND_REG_EXEC_0_MODE(RENDER_MODE)) {
             if (renderMode == RM6_BIN_VISIBILITY) return !(condition & CP_COND_REG_EXEC_0_BINNING);
             if (renderMode == RM6_BIN_RENDER_START || renderMode == RM6_BIN_END_OF_DRAWS || renderMode == RM6_BIN_RESOLVE)
                 return !(condition & CP_COND_REG_EXEC_0_GMEM);

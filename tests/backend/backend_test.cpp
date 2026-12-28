@@ -1592,6 +1592,7 @@ static void aTileFunctionRunsForEveryTile(Queue *queue) {
             const uint64_t gmemAddr = state(device).tu->physical_device->gmem_base + word(REG_A6XX_RB_MRT_BASE_GMEM(0));
             CHECK(tu_desc_get_addr<A7XX>(const_cast<uint32_t *>(descriptor(set, 0))) == (mode == tileMemory ? gmemAddr : surface));
         });
+        streams.filterRenderMode = true;
         streams.run(fake::jobs.back());
         CHECK(dispatches && std::ranges::all_of(reached, [](int times) { return times == 1; }));
         CHECK((dispatches > 1) == (mode == tileMemory) && drawn >= 2 * dispatches);

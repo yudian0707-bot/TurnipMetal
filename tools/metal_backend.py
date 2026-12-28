@@ -108,7 +108,10 @@ class Build:
 
     def __init__(self, tree, directory, options, cross=None, jobs='6'):
         self.tree, self.directory = tree, directory
-        self.nm, self.ar, self.prefix = (LLVM / 'llvm-nm', LLVM / 'llvm-ar', '_') if cross else ('nm', 'ar', '')
+        if sys.platform == 'darwin':
+            self.nm, self.ar, self.prefix = os.environ.get('NM', 'nm'), os.environ.get('AR', 'ar'), '_'
+        else:
+            self.nm, self.ar, self.prefix = (LLVM / 'llvm-nm', LLVM / 'llvm-ar', '_') if cross else ('nm', 'ar', '')
         stamp = directory / '.options'
         wanted = '\n'.join([os.environ.get('TOOLCHAIN', ''), *OPTIONS, *options, cross.read_text() if cross else ''])
         if not stamp.is_file() or stamp.read_text() != wanted:
@@ -122,14 +125,16 @@ class Build:
             self.commands.setdefault(Path(entry['file']).name, entry)
 
     def symbols(self, which, *files):
-        text = output_of(self.nm, which, '--format=posix', *files, cwd=self.directory, stderr=subprocess.DEVNULL)
+        flags = ('-U', '-P') if (sys.platform == 'darwin' and 'llvm-nm' not in str(self.nm) and which == '--defined-only') else (which, '--format=posix')
+        text = output_of(self.nm, *flags, *files, cwd=self.directory, stderr=subprocess.DEVNULL)
         return {line.split()[0].removeprefix(self.prefix) for line in text.split('\n') if line and not line.endswith(':')}
 
     def compile(self, source, like, output, *options):
         """Compile SOURCE the way Mesa compiles its file LIKE."""
         command = shlex.split(self.commands[like]['command'])
         for option, value in (('-o', output), ('-MF', output.with_suffix('.d')), ('-MQ', output), ('-c', source)):
-            command[command.index(option) + 1] = value
+            if option in command:
+                command[command.index(option) + 1] = value
         run(*command, *options, cwd=self.directory)
         return output
 
@@ -186,6 +191,23 @@ class Build:
 
 
 def darwin_cross(output, sdk):
+    if sys.platform == 'darwin':
+        clang = output_of('xcrun', '--find', 'clang').strip()
+        clangxx = output_of('xcrun', '--find', 'clang++').strip()
+        ar = output_of('xcrun', '--find', 'ar').strip()
+        ccache = shutil.which('ccache')
+        wrap = lambda tool: [ccache, tool] if ccache else [tool]
+        flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', str(sdk), '-fstack-protector-strong']
+        cross = output / 'darwin.cross'
+        cross.write_text('[binaries]\n' +
+                         ''.join(f"{key} = {wrap(tool)!r}\n" for key, tool in
+                                 [('c', clang), ('cpp', clangxx), ('objc', clang)]) +
+                         f"ar = {ar!r}\npkg-config = '/usr/bin/false'\n"
+                         "[host_machine]\nsystem = 'darwin'\ncpu_family = 'aarch64'\ncpu = 'arm64'\nendian = 'little'\n"
+                         '[properties]\nneeds_exe_wrapper = true\n[built-in options]\n' +
+                         ''.join(f'{key}_args = {flags!r}\n{key}_link_args = {flags!r}\n'
+                                 for key in ('c', 'cpp', 'objc')))
+        return cross
     flags = ['-target', 'arm64e-apple-macos14.0', '-isysroot', str(sdk), '-fstack-protector-strong']
     cross = output / 'darwin.cross'
     cross.write_text('[binaries]\n' +

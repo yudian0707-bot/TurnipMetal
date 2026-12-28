@@ -42,8 +42,8 @@ enum : size_t {Page=4096};
 #ifndef GPU_HOST_CPU_PAGE_SIZE
 #define GPU_HOST_CPU_PAGE_SIZE 4096
 #endif
-enum : size_t {CpuPage=GPU_HOST_CPU_PAGE_SIZE};
-static_assert(CpuPage>=Page && (CpuPage%Page)==0 && (CpuPage&(CpuPage-1))==0,"CpuPage must be a power-of-two multiple of Page");
+inline constexpr size_t CpuPage=GPU_HOST_CPU_PAGE_SIZE;
+static_assert(CpuPage>=size_t(Page) && (CpuPage%size_t(Page))==0 && (CpuPage&(CpuPage-1))==0,"CpuPage must be a power-of-two multiple of Page");
 
 class OSObject {
 public:
@@ -60,7 +60,7 @@ public:
     uint64_t takeBlock(uint8_t *host,bool neighbour)
     {
         next_+=neighbour?CpuPage:2*CpuPage;
-        for(size_t k=0;k<CpuPage/Page;++k)pages_[next_+k*Page]=host+k*Page;
+        for(size_t k=0;k<CpuPage/size_t(Page);++k)pages_[next_+k*Page]=host+k*Page;
         return next_;
     }
     uint64_t take(uint8_t *host,bool neighbour) {return takeBlock(host,neighbour);}
@@ -98,7 +98,7 @@ struct Pages {
     Pages &operator=(const Pages &)=delete;
     void populate()
     {
-        const size_t sub=CpuPage/Page;
+        const size_t sub=CpuPage/size_t(Page);
         for(size_t i=0;i<physical.size();i+=sub)if(!physical[i]) {
             const uint64_t base=ram.takeBlock(bytes+i*Page,contiguous && i);
             for(size_t k=0;k<sub;++k)physical[i+k]=base+k*Page;

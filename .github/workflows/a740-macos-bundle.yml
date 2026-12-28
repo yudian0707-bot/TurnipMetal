@@ -18,9 +18,9 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "macOS runner label (macos-26 default; namespace-profile-macos26 fallback)"
+        description: "macOS runner label (namespace-profile-macos26 default; macos-26 fallback)"
         type: string
-        default: "macos-26"
+        default: "namespace-profile-macos26"
 
 permissions:
   contents: read
@@ -31,7 +31,7 @@ concurrency:
 
 jobs:
   bundle:
-    runs-on: ${{ inputs.runner || 'macos-26' }}
+    runs-on: ${{ inputs.runner || 'namespace-profile-macos26' }}
     timeout-minutes: 90
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -69,28 +69,53 @@ jobs:
           echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/venv/bin/meson" --version
 
-      - name: Cache pinned Mesa source
-        uses: actions/cache@v4
+      - name: Restore pinned Mesa source
+        id: mesa-cache
+        uses: actions/cache/restore@v4
         with:
           path: inputs/git/mesa
           key: mesa-src-${{ hashFiles('pins/mesa.lock.toml') }}
 
-      - name: Cache pinned LLVM 21.1.8 archives
-        uses: actions/cache@v4
+      - name: Restore pinned LLVM 21.1.8 archives
+        id: llvm-cache
+        uses: actions/cache/restore@v4
         with:
           path: inputs/*.tar.xz
           key: llvm-src-${{ hashFiles('pins/metal-compiler.lock.toml') }}
 
-      - name: Cache ccache
-        uses: actions/cache@v4
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
         with:
           path: inputs/compile-cache/ccache
-          key: a740-macos-ccache-${{ hashFiles('pins/mesa.lock.toml', 'mesa/series', 'pins/metal-compiler.lock.toml', 'tools/metal_backend.py', 'tools/build_macos.py') }}
-          restore-keys: a740-macos-ccache-
+          key: a740-macos-ccache-${{ hashFiles('pins/mesa.lock.toml', 'mesa/series', 'pins/metal-compiler.lock.toml', 'tools/metal_backend.py', 'tools/build_macos.py') }}-${{ github.run_id }}
+          restore-keys: |
+            a740-macos-ccache-${{ hashFiles('pins/mesa.lock.toml', 'mesa/series', 'pins/metal-compiler.lock.toml', 'tools/metal_backend.py', 'tools/build_macos.py') }}-
+            a740-macos-ccache-
 
       - name: Build TurnipMetal.bundle and programs
         run: |
           python3 tools/build_macos.py --output build --inputs inputs --programs
+
+      - name: Save pinned Mesa source
+        if: always() && steps.mesa-cache.outputs.cache-hit != 'true' && hashFiles('inputs/git/mesa/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: inputs/git/mesa
+          key: mesa-src-${{ hashFiles('pins/mesa.lock.toml') }}
+
+      - name: Save pinned LLVM 21.1.8 archives
+        if: always() && steps.llvm-cache.outputs.cache-hit != 'true' && hashFiles('inputs/*.tar.xz') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: inputs/*.tar.xz
+          key: llvm-src-${{ hashFiles('pins/metal-compiler.lock.toml') }}
+
+      - name: Save ccache
+        if: always() && hashFiles('inputs/compile-cache/ccache/**') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: inputs/compile-cache/ccache
+          key: a740-macos-ccache-${{ hashFiles('pins/mesa.lock.toml', 'mesa/series', 'pins/metal-compiler.lock.toml', 'tools/metal_backend.py', 'tools/build_macos.py') }}-${{ github.run_id }}
 
       - name: Verify bundle and programs
         run: |

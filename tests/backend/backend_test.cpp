@@ -1641,13 +1641,21 @@ static void theShaderSeesTheThreadgroup(Queue *queue) {
     CHECK(run(queue, buffer));
     bool seen = false;
     Streams streams([&](const Packet &packet) {
-        if (packet.opcode != CP_LOAD_STATE6_FRAG || packet.payload.size() != 5)
+        if (packet.opcode != CP_LOAD_STATE6_FRAG)
             return;
-        const uint64_t address = packet.payload[3] | uint64_t(packet.payload[4] & 0x1ffff) << 32;
-        const fake::Bo *bo = fake::find(address);
-        if (!bo)
+        const uint32_t *params = nullptr;
+        if (packet.payload.size() == 5) {
+            const uint64_t address = packet.payload[3] | uint64_t(packet.payload[4] & 0x1ffff) << 32;
+            const fake::Bo *bo = fake::find(address);
+            if (!bo)
+                return;
+            params = reinterpret_cast<const uint32_t *>(bo->memory + (address - bo->iova));
+        } else if (packet.payload.size() >= 14 &&
+                   (packet.payload[0] & CP_LOAD_STATE6_0_STATE_TYPE__MASK) == CP_LOAD_STATE6_0_STATE_TYPE(ST6_CONSTANTS)) {
+            params = packet.payload.data() + 3;
+        } else {
             return;
-        const uint32_t *params = reinterpret_cast<const uint32_t *>(bo->memory + (address - bo->iova));
+        }
         seen |= params[0] == 7 && params[1] == 3 && params[2] == 1 && params[8] == 16 && params[9] == 8 && params[10] == 1;
     });
     streams.run(fake::jobs.back());

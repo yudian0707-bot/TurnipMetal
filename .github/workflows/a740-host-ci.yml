@@ -37,9 +37,9 @@ jobs:
         run: |
           python3 tools/test kernel page-tables hazards retirement notifications pipeline-variants conformance build-trees
 
-      - name: Cache pinned Mesa source
+      - name: Restore pinned Mesa source
         id: mesa-cache
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/mesa-store
           key: mesa-410402205e4a54f6b596f30afbfa48903b2a574b
@@ -54,12 +54,21 @@ jobs:
           runpy.run_path('tools/metal_backend.py')['fetch'](store)
           PY
 
-      - name: Cache backend compile cache
-        uses: actions/cache@v4
+      - name: Save pinned Mesa source
+        if: always() && steps.mesa-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/mesa-store
+          key: mesa-410402205e4a54f6b596f30afbfa48903b2a574b
+
+      - name: Restore backend compile cache
+        uses: actions/cache/restore@v4
         with:
           path: ${{ runner.temp }}/ccache
-          key: a740-backend-ccache-${{ hashFiles('pins/mesa.lock.toml', 'mesa/series', 'tools/metal_backend.py') }}
-          restore-keys: a740-backend-ccache-
+          key: a740-backend-ccache-${{ hashFiles('pins/mesa.lock.toml', 'mesa/series', 'tools/metal_backend.py') }}-${{ github.run_id }}
+          restore-keys: |
+            a740-backend-ccache-${{ hashFiles('pins/mesa.lock.toml', 'mesa/series', 'tools/metal_backend.py') }}-
+            a740-backend-ccache-
 
       - name: Run A740 backend ASan/UBSan test suite
         env:
@@ -70,3 +79,10 @@ jobs:
         run: |
           mkdir -p "$OUT" "$CCACHE_DIR"
           python3 tests/backend/run.py
+
+      - name: Save backend compile cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: a740-backend-ccache-${{ hashFiles('pins/mesa.lock.toml', 'mesa/series', 'tools/metal_backend.py') }}-${{ github.run_id }}

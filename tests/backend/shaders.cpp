@@ -12,7 +12,7 @@
 #include "util/blob.h"
 
 // As in shader_abi.h, which needs C++20, where GCC refuses the initializers of NIR's builder.
-constexpr uint32_t chipID = 0x44050001, pushConstantBytes = 16;
+constexpr uint32_t chipID = 0x43050a01, pushConstantBytes = 16;
 constexpr uint64_t ucheTrapBase = 0x1fffffffff000;
 
 static const auto constant = gl_access_qualifier(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);

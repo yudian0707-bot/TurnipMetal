@@ -31,7 +31,7 @@ OPTIONS = ('gallium-drivers= vulkan-drivers=freedreno platforms= glx=disabled eg
 LIBRARY = 'src/freedreno/vulkan/libvulkan_freedreno.a'
 # The generated tables that name every function a driver might have.
 TABLES = ('tu_entrypoints.cc', 'vk_common_entrypoints.c', 'vk_cmd_enqueue_entrypoints.c', 'wsi_common_entrypoints.c')
-GENERATION = '<A8XX>'
+GENERATION = '<A7XX>'
 
 
 def run(*args, **kwargs):

@@ -57,7 +57,7 @@ public:
         restart();
         GpuDeviceConfig config{};
         config.rings=&rings;config.space=&space;config.output_bits=36;config.render_reserve=reserve;
-        config.info.budget_bytes=budget;config.info.max_bo_bytes=GpuMemoryMaxBytes;config.info.chip_id=0x44050001;
+        config.info.budget_bytes=budget;config.info.max_bo_bytes=GpuMemoryMaxBytes;config.info.chip_id=0x43050a01;
         config.power={this,acquire,releasePower,[](void *c) {return !self(c)->asleep;},[](void *c) {++self(c)->placed;},
             [](void *c) {return self(c)->polled;},[](void *c) {++self(c)->ring_failures;},
             [](const char *line) {current()->lines.push_back(line);}};

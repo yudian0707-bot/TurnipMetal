@@ -1,0 +1,70 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: a740-host-ci
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/a740]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: a740-host-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            bison build-essential ccache clang cmake flex g++-14 glslang-tools \
+            libssl-dev lld meson ninja-build patch pkg-config python3 \
+            python3-mako python3-packaging python3-yaml zlib1g-dev
+          sudo update-alternatives --install /usr/bin/c++ c++ /usr/bin/g++-14 100
+          c++ --version
+          cc --version
+
+      - name: Fast host tests
+        run: |
+          python3 tools/test kernel page-tables hazards retirement notifications pipeline-variants conformance build-trees
+
+      - name: Cache pinned Mesa source
+        id: mesa-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/mesa-store
+          key: mesa-410402205e4a54f6b596f30afbfa48903b2a574b
+
+      - name: Fetch pinned Mesa
+        if: steps.mesa-cache.outputs.cache-hit != 'true'
+        run: |
+          python3 - <<'PY'
+          import os, runpy
+          from pathlib import Path
+          store = Path(os.environ['RUNNER_TEMP']) / 'mesa-store'
+          runpy.run_path('tools/metal_backend.py')['fetch'](store)
+          PY
+
+      - name: Cache backend compile cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ccache
+          key: a740-backend-ccache-${{ hashFiles('pins/mesa.lock.toml', 'mesa/series', 'tools/metal_backend.py') }}
+          restore-keys: a740-backend-ccache-
+
+      - name: Run A740 backend ASan/UBSan test suite
+        env:
+          METAL_MESA_SOURCE: ${{ runner.temp }}/mesa-store
+          OUT: ${{ runner.temp }}/backend-out
+          JOBS: "4"
+          CCACHE_DIR: ${{ runner.temp }}/ccache
+        run: |
+          mkdir -p "$OUT" "$CCACHE_DIR"
+          python3 tests/backend/run.py

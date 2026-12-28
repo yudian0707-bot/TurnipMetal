@@ -19,7 +19,7 @@ constexpr MTLGPUFamily families[] = {
 // translated back to AIR 2.7, without what is newer. What else goes by the number, this device answers itself.
 constexpr NSUInteger macFeatureProfile = 10003;
 
-constexpr uint32_t threadgroupMemory = 32768;          // the A830's cs_shared_mem_size, freedreno_devices.py
+constexpr uint32_t threadgroupMemory = 32768;          // the A740's cs_shared_mem_size, freedreno_devices.py
 
 MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
     return {
@@ -195,7 +195,7 @@ MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
 // in CORPORATION, and so gets the set that asks least of a driver.
 - (NSString *)vendorName { return @"QUALCOMM CORPORATION"; }
 - (NSString *)familyName { return @"Adreno"; }
-- (NSString *)productName { return @"830"; }
+- (NSString *)productName { return @"740"; }
 - (MTLDeviceLocation)location { return MTLDeviceLocationBuiltIn; }
 - (NSUInteger)locationNumber { return 0; }
 - (uint64_t)maxTransferRate { return 0; }

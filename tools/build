@@ -95,7 +95,7 @@ def record(bundle, mesa, sdk, image):
     commit = output_of('git', '-C', REPO, 'rev-parse', 'HEAD') + ('-dirty' if output_of('git', '-C', REPO, 'status', '--porcelain') else '')
     return {
         'turnipmetal': commit, 'mesa': mesa['commit'], 'llvm': LLVM['version'],
-        'chips': re.findall(r'\b0x44\w+', (REPO / 'shader_abi.h').read_text()),
+        'chips': re.findall(r'\b0x4[34]\w+', (REPO / 'shader_abi.h').read_text()),
         'gpu_abi': int(re.search(r'GpuAbiVersion = (\d+)', (REPO / 'gpu_abi.h').read_text())[1]),
         'sdk': digest(sdk / 'SDKSettings.json'), 'image': image,
         'files': {str(file.relative_to(bundle)): digest(file) for file in sorted(bundle.rglob('*')) if file.is_file()}}

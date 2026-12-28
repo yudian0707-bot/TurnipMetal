@@ -467,13 +467,13 @@ static Seen look(const fake::Job &job) {
     Streams streams([&](const Packet &packet) {
         if (packet.opcode == CP_DRAW_INDX_OFFSET || packet.opcode == CP_DRAW_AUTO) {
             seen.draws++;
-            const auto at = packet.registers.find(REG_A8XX_GRAS_SC_CNTL);
-            seen.primMode.push_back(at == packet.registers.end() ? ~0u : (at->second & A8XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK) >>
-                                                                             A8XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__SHIFT);
+            const auto at = packet.registers.find(REG_A6XX_GRAS_SC_CNTL);
+            seen.primMode.push_back(at == packet.registers.end() ? ~0u : (at->second & A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__MASK) >>
+                                                                             A6XX_GRAS_SC_CNTL_SINGLE_PRIM_MODE__SHIFT);
         } else if (packet.opcode == CP_COND_REG_EXEC && (packet.payload[0] & CP_COND_REG_EXEC_0_SYSMEM) &&
                    !(packet.payload[0] & CP_COND_REG_EXEC_0_GMEM)) {
             seen.sysmemOnly++;
-        } else if (packet.opcode == CP_SET_MARKER && (packet.payload[0] & A8XX_CP_SET_MARKER_0_MODE__MASK) == RM6_BIN_RENDER_START) {
+        } else if (packet.opcode == CP_SET_MARKER && (packet.payload[0] & A6XX_CP_SET_MARKER_0_MODE__MASK) == RM6_BIN_RENDER_START) {
             seen.tiles++;
         }
     });
@@ -525,14 +525,14 @@ static std::vector<DrawSeen> drawsOf(const fake::Job &job, uint32_t passes = CP_
 // Like an indirect draw it also drops the numbers that an earlier draw would have the vertex function told.
 // The autotuner counts the samples of some passes and not of others.
 static bool alike(DrawSeen a, DrawSeen b, bool indexed, uint32_t type) {
-    std::vector<uint32_t> own = {REG_A8XX_PC_RESTART_INDEX, REG_A8XX_SP_UPDATE_CNTL, REG_A6XX_RB_SAMPLE_COUNTER_CNTL};
-    for (uint32_t i = 4; i < shader::mostPushConstantBytes / 4; i++) own.push_back(REG_A8XX_SP_SHARED_CONSTANT_GFX(i));
+    std::vector<uint32_t> own = {REG_A6XX_PC_RESTART_INDEX, REG_A7XX_SP_UPDATE_CNTL, REG_A6XX_RB_SAMPLE_COUNTER_CNTL};
+    for (uint32_t i = 4; i < shader::mostPushConstantBytes / 4; i++) own.push_back(REG_A7XX_SP_SHARED_CONSTANT_GFX(i));
     for (uint32_t i = 0; i < 3; i++) own.insert(own.end(), {REG_A6XX_VFD_VERTEX_BUFFER_SIZE(i), REG_A6XX_VFD_VERTEX_BUFFER_STRIDE(i)});
     for (uint32_t at : own) {
         a.registers.erase(at);
         b.registers.erase(at);
     }
-    if (indexed) b.registers[REG_A8XX_PC_CNTL] = b.registers[REG_A8XX_VPC_PC_CNTL] = 0;
+    if (indexed) b.registers[REG_A6XX_PC_CNTL] = b.registers[REG_A7XX_VPC_PC_CNTL] = 0;
     const uint32_t kept = CP_DRAW_INDX_OFFSET_0_PRIM_TYPE__MASK | (indexed ? 0 : CP_DRAW_INDX_OFFSET_0_INDEX_SIZE__MASK);
     a.packet[0] = (a.packet[0] & ~kept) | (b.packet[0] & kept);
     for (const auto &[at, value] : a.registers)
@@ -618,11 +618,11 @@ static void drawsFromMemoryAreLikeOthers(Queue *queue) {
                 const CommandDraw &one = wanted[draw - 1];
                 CHECK(alike(plain[i / each * 6 + draw], seen[i], one.indexBytes, one.type));
                 auto registers = seen[i].registers;
-                const auto constant = [&](uint32_t n) { return registers[REG_A8XX_SP_SHARED_CONSTANT_GFX(n)] | uint64_t(registers[REG_A8XX_SP_SHARED_CONSTANT_GFX(n + 1)]) << 32; };
+                const auto constant = [&](uint32_t n) { return registers[REG_A7XX_SP_SHARED_CONSTANT_GFX(n)] | uint64_t(registers[REG_A7XX_SP_SHARED_CONSTANT_GFX(n + 1)]) << 32; };
                 CHECK(constant(8) == (one.baseVertex | uint64_t(one.baseInstance) << 32));
                 CHECK(((seen[i].packet[0] & CP_DRAW_INDX_OFFSET_0_PRIM_TYPE__MASK) == std::array{DI_PT_POINTLIST, DI_PT_LINELIST, DI_PT_LINESTRIP, DI_PT_TRILIST, DI_PT_TRISTRIP}[one.type]));
-                CHECK(registers[REG_A8XX_PC_CNTL] == (one.indexBytes && (one.type == 2 || one.type == 4)) && registers[REG_A8XX_PC_CNTL] == registers[REG_A8XX_VPC_PC_CNTL]);
-                CHECK(!one.indexBytes || registers[REG_A8XX_PC_RESTART_INDEX] == (one.indexBytes == 2 ? 0xffff : ~0u));
+                CHECK(registers[REG_A6XX_PC_CNTL] == (one.indexBytes && (one.type == 2 || one.type == 4)) && registers[REG_A6XX_PC_CNTL] == registers[REG_A7XX_VPC_PC_CNTL]);
+                CHECK(!one.indexBytes || registers[REG_A6XX_PC_RESTART_INDEX] == (one.indexBytes == 2 ? 0xffff : ~0u));
                 for (uint32_t n = 0; n < 3; n++) {
                     const bool own = layout.strides != layout.draw && n != 1;
                     CHECK(registers[REG_A6XX_VFD_VERTEX_BUFFER_STRIDE(n)] == (own ? strideOf(uint32_t(draw), n) : strides[n]));
@@ -744,7 +744,7 @@ static void patchesFromMemoryAreLikeOthers(Queue *queue) {
             CHECK(alike(plain[i], seen[i], n == 2, 5));
             CHECK(!((plain[i].packet[0] ^ seen[i].packet[0]) & CP_DRAW_INDX_OFFSET_0_PRIM_TYPE__MASK));
             if (!patched || !n || n == 3) continue;
-            uint32_t given[sizeof(shader::PatchConstants) / 4], at = REG_A8XX_SP_SHARED_CONSTANT_GFX(shader::patchOffset / 4);
+            uint32_t given[sizeof(shader::PatchConstants) / 4], at = REG_A7XX_SP_SHARED_CONSTANT_GFX(shader::patchOffset / 4);
             for (uint32_t &word : given) word = seen[i].registers.at(at++);
             CHECK(!memcmp(given, &constants[n - 1], sizeof given));
         }
@@ -807,14 +807,14 @@ static void commandsBringPipelines(Queue *queue) {
             const size_t at = i % 8;
             auto &registers = seen[i].registers, &others = plain[i].registers;
             if (at && at < 7) {
-                const auto constant = [&](uint32_t n) { return registers[REG_A8XX_SP_SHARED_CONSTANT_GFX(n)] | uint64_t(registers[REG_A8XX_SP_SHARED_CONSTANT_GFX(n + 1)]) << 32; };
+                const auto constant = [&](uint32_t n) { return registers[REG_A7XX_SP_SHARED_CONSTANT_GFX(n)] | uint64_t(registers[REG_A7XX_SP_SHARED_CONSTANT_GFX(n + 1)]) << 32; };
                 const auto is = [&](uint64_t address, uint32_t words) { return !memcmp(fake::find(address)->memory + (address - fake::find(address)->iova), record, 4 * words); };
                 CHECK(is(constant(0), order[at - 1] ? 5 : 0) && is(constant(2), 5));
                 for (uint32_t n = 0; n < 3; n++) CHECK(registers[REG_A6XX_VFD_VERTEX_BUFFER_STRIDE(n)] == strides[1][n]);
             }
             for (auto *of : {&registers, &others}) {
-                of->erase(REG_A8XX_SP_UPDATE_CNTL);
-                for (uint32_t n = 0; n < 10; n++) of->erase(REG_A8XX_SP_SHARED_CONSTANT_GFX(n));
+                of->erase(REG_A7XX_SP_UPDATE_CNTL);
+                for (uint32_t n = 0; n < 10; n++) of->erase(REG_A7XX_SP_SHARED_CONSTANT_GFX(n));
                 for (uint32_t n = 0; n < 3; n++) of->erase(REG_A6XX_VFD_VERTEX_BUFFER_STRIDE(n));
             }
             for (const auto &[number, value] : registers)
@@ -955,10 +955,10 @@ static void aBlendedDrawStopsOnlyWhatFollows(Queue *queue) {
     std::vector<Seen> draws;
     bool stopped = false;
     Streams streams([&](const Packet &packet) {
-        if (packet.opcode == CP_REG_RMW && (packet.payload[0] & CP_REG_RMW_0_DST_REG__MASK) == REG_A8XX_GRAS_SC_BIN_CNTL)
-            stopped |= packet.payload[2] & A8XX_GRAS_SC_BIN_CNTL_FORCE_LRZ_WRITE_DIS;
+        if (packet.opcode == CP_REG_RMW && (packet.payload[0] & CP_REG_RMW_0_DST_REG__MASK) == REG_A6XX_GRAS_SC_BIN_CNTL)
+            stopped |= packet.payload[2] & A6XX_GRAS_SC_BIN_CNTL_FORCE_LRZ_WRITE_DIS;
         if (packet.opcode == CP_DRAW_INDX_OFFSET)
-            draws.push_back({bool(packet.registers.at(REG_A8XX_GRAS_LRZ_CNTL) & A8XX_GRAS_LRZ_CNTL_LRZ_WRITE), std::exchange(stopped, false)});
+            draws.push_back({bool(packet.registers.at(REG_A6XX_GRAS_LRZ_CNTL) & A6XX_GRAS_LRZ_CNTL_LRZ_WRITE), std::exchange(stopped, false)});
     });
     streams.run(fake::jobs.back());
     CHECK(draws.size() && draws.size() % 4 == 0);
@@ -1184,7 +1184,7 @@ static std::string moves(Queue *queue, VkPipeline pipeline, const DepthStencil &
             seen += "\n";
         };
         if (packet.opcode == CP_DRAW_INDX_OFFSET || packet.opcode == CP_DRAW_AUTO) {
-            line("draw", {REG_A6XX_RB_DEPTH_CNTL, REG_A6XX_RB_STENCIL_CNTL, REG_A6XX_RB_DEPTH_PLANE_CNTL, REG_A8XX_GRAS_LRZ_CNTL}, 0);
+            line("draw", {REG_A6XX_RB_DEPTH_CNTL, REG_A6XX_RB_STENCIL_CNTL, REG_A6XX_RB_DEPTH_PLANE_CNTL, REG_A6XX_GRAS_LRZ_CNTL}, 0);
             line("depth", {REG_A7XX_RB_DEPTH_BUFFER_INFO, REG_A6XX_RB_DEPTH_BUFFER_PITCH}, REG_A6XX_RB_DEPTH_BUFFER_BASE,
                  REG_A6XX_RB_DEPTH_GMEM_BASE);
             line("stencil", {REG_A7XX_RB_STENCIL_BUFFER_INFO, REG_A6XX_RB_STENCIL_BUFFER_PITCH}, REG_A6XX_RB_STENCIL_BUFFER_BASE,
@@ -1198,7 +1198,7 @@ static std::string moves(Queue *queue, VkPipeline pipeline, const DepthStencil &
                                  REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_PITCH},
                  REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_BASE, REG_A6XX_RB_RESOLVE_GMEM_BUFFER_BASE);
         } else if (packet.opcode == CP_BLIT) {
-            line("from", {REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO, REG_A7XX_TPL1_A2D_SRC_TEXTURE_PITCH}, REG_A8XX_TPL1_A2D_SRC_TEXTURE_BASE);
+            line("from", {REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO, REG_A7XX_TPL1_A2D_SRC_TEXTURE_PITCH}, REG_A7XX_TPL1_A2D_SRC_TEXTURE_BASE);
             const bool clears = word(REG_A6XX_RB_A2D_BLT_CNTL) & A6XX_RB_A2D_BLT_CNTL_SOLID_COLOR;
             line("to", {REG_A6XX_RB_A2D_DEST_BUFFER_INFO, REG_A6XX_RB_A2D_DEST_BUFFER_PITCH, clears ? REG_A6XX_RB_A2D_CLEAR_COLOR_DW0 : 0},
                  REG_A6XX_RB_A2D_DEST_BUFFER_BASE);
@@ -1589,7 +1589,7 @@ static void aTileFunctionRunsForEveryTile(Queue *queue) {
             // Like the attachment of the draws: at an offset in tile memory, or where the picture is.
             const uint64_t set = (word(computeHeap + 2) | uint64_t(word(computeHeap + 3)) << 32) & ~63ull;
             const uint64_t surface = word(REG_A6XX_RB_MRT_BASE(0)) | uint64_t(word(REG_A6XX_RB_MRT_BASE(0) + 1)) << 32;
-            CHECK(tu_desc_get_addr<A8XX>(const_cast<uint32_t *>(descriptor(set, 0))) ==
+            CHECK(tu_desc_get_addr<A7XX>(const_cast<uint32_t *>(descriptor(set, 0))) ==
                   (mode == tileMemory ? word(REG_A6XX_RB_MRT_BASE_GMEM(0)) : surface));
         });
         streams.run(fake::jobs.back());
@@ -1693,10 +1693,10 @@ static void dispatchesFromMemoryAreLikeOthers(Queue *queue) {
     };
     const auto alike = [](Launch a, Launch b) {
         for (uint32_t i = 0; i < shader::mostPushConstantBytes / 4; i++) {
-            a.registers.erase(REG_A8XX_SP_SHARED_CONSTANT_GFX(i));
-            b.registers.erase(REG_A8XX_SP_SHARED_CONSTANT_GFX(i));
+            a.registers.erase(REG_A7XX_SP_SHARED_CONSTANT_GFX(i));
+            b.registers.erase(REG_A7XX_SP_SHARED_CONSTANT_GFX(i));
         }
-        a.registers.erase(REG_A8XX_SP_UPDATE_CNTL), b.registers.erase(REG_A8XX_SP_UPDATE_CNTL);     // an event: what to load again
+        a.registers.erase(REG_A7XX_SP_UPDATE_CNTL), b.registers.erase(REG_A7XX_SP_UPDATE_CNTL);     // an event: what to load again
         if (!a.registers.contains(REG_A6XX_SP_PS_INSTR_SIZE)) b.registers.erase(REG_A6XX_SP_PS_INSTR_SIZE);     // a longer function's, before
         for (const auto &[one, other, name] : {std::tuple(&a, &b, "plain"), std::tuple(&b, &a, "from memory")}) {
             for (const auto &[at, value] : one->registers)
@@ -1747,7 +1747,7 @@ static void dispatchesFromMemoryAreLikeOthers(Queue *queue) {
                     CHECK(plain.size() == 1 && alike(plain[0].launch, seen[i].launch));
                     CHECK(!i || seen[i].waited == one.waits);
                     const auto constant = [&](uint32_t n) {
-                        const auto at = [&](uint32_t word) { return seen[i].launch.registers.at(REG_A8XX_SP_SHARED_CONSTANT_GFX(word)); };
+                        const auto at = [&](uint32_t word) { return seen[i].launch.registers.at(REG_A7XX_SP_SHARED_CONSTANT_GFX(word)); };
                         return at(n) | uint64_t(at(n + 1)) << 32;
                     };
                     const uint64_t command = memory.address + sizeof layout + (skipped + i + 1) * layout.stride;

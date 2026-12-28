@@ -12,7 +12,7 @@
 namespace shader {
 
 // The GPU that shaders are compiled for. The backend opens no other.
-constexpr uint32_t chipID = 0x44050001;                // SM8750's Adreno 830
+constexpr uint32_t chipID = 0x43050a01;                // SM8550's Adreno 740
 constexpr uint64_t ucheTrapBase = 0x1fffffffff000;
 
 // What Metal's compiler service hands the plug-in: serialized bitcode (bit 8) of this version, in which it has already written the
@@ -273,8 +273,8 @@ constexpr uint32_t registerPacket(uint32_t first, uint32_t count) { return 4u <<
 constexpr uint32_t packet(uint32_t opcode, uint32_t words) { return 7u << 28 | words | oddParity(words) << 15 | opcode << 16 | oddParity(opcode) << 23; }
 constexpr uint32_t CP_NOP = 0x10, CP_WAIT_FOR_ME = 0x13, CP_WAIT_FOR_IDLE = 0x26, CP_EXEC_CS = 0x33, CP_DRAW_INDX_OFFSET = 0x38,
                    CP_CCHE_INVALIDATE = 0x3a, CP_INDIRECT_BUFFER = 0x3f, CP_COND_REG_EXEC = 0x47, CP_INDIRECT_BUFFER_CHAIN = 0x57;
-constexpr uint32_t PC_CNTL = 0x9b01, VPC_PC_CNTL = 0x930f, PC_RESTART_INDEX = 0x9b15, VFD_INDEX_OFFSET = 0xa00e, VFD_VERTEX_BUFFER = 0xa010,
-                   SP_CS_CNTL_1 = 0xa9b1, SP_CS_NDRANGE = 0xa9d4, SP_CS_NDRANGE_7 = 0xa9df, SP_SHARED_CONSTANT_GFX = 0xab30;
+constexpr uint32_t PC_CNTL = 0x9b00, VPC_PC_CNTL = 0x9109, PC_RESTART_INDEX = 0x9803, VFD_INDEX_OFFSET = 0xa00e, VFD_VERTEX_BUFFER = 0xa010,
+                   SP_CS_CNTL_1 = 0xa9b1, SP_CS_NDRANGE = 0xa9d4, SP_CS_NDRANGE_7 = 0xa9df, SP_SHARED_CONSTANT_GFX = 0xab40;
 constexpr uint32_t nothing = packet(CP_NOP, 0);
 
 // An MTLResourceID is the address of this, and the commands follow it, which all draw or all dispatch. A command is packets, which the CPU

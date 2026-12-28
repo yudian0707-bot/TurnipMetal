@@ -134,7 +134,7 @@ void writeTimestamp(VkCommandBuffer commands, uint64_t to, bool afterWork) {
         tu_cs_emit_pkt7(cs, CP_BARRIER, 1);
         tu_cs_emit(cs, 1);
     }
-    cs->reg_to_mem(to, CP_ALWAYS_ON_COUNTER(A8XX));
+    cs->reg_to_mem(to, CP_ALWAYS_ON_COUNTER(A7XX));
 }
 void waitForTimestamps(VkCommandBuffer commands) { tu_cs_emit_pkt7(&tu_cmd_buffer_from_handle(commands)->cs, CP_WAIT_MEM_WRITES, 0); }
 
@@ -146,10 +146,10 @@ static_assert(shader::CP_NOP == ::CP_NOP && shader::CP_DRAW_INDX_OFFSET == ::CP_
 static_assert(shader::CP_INDIRECT_BUFFER == ::CP_INDIRECT_BUFFER && shader::CP_INDIRECT_BUFFER_CHAIN == ::CP_INDIRECT_BUFFER_CHAIN);
 static_assert(shader::CP_WAIT_FOR_ME == ::CP_WAIT_FOR_ME && shader::CP_WAIT_FOR_IDLE == ::CP_WAIT_FOR_IDLE && shader::CP_EXEC_CS == ::CP_EXEC_CS);
 static_assert(shader::CP_CCHE_INVALIDATE == ::CP_CCHE_INVALIDATE);
-static_assert(shader::PC_CNTL == REG_A8XX_PC_CNTL && shader::VPC_PC_CNTL == REG_A8XX_VPC_PC_CNTL && shader::PC_RESTART_INDEX == REG_A8XX_PC_RESTART_INDEX);
+static_assert(shader::PC_CNTL == REG_A6XX_PC_CNTL && shader::VPC_PC_CNTL == REG_A7XX_VPC_PC_CNTL && shader::PC_RESTART_INDEX == REG_A6XX_PC_RESTART_INDEX);
 static_assert(shader::VFD_INDEX_OFFSET == REG_A6XX_VFD_INDEX_OFFSET && shader::VFD_INDEX_OFFSET + 1 == REG_A6XX_VFD_INSTANCE_START_OFFSET);
 static_assert(shader::VFD_VERTEX_BUFFER == REG_A6XX_VFD_VERTEX_BUFFER_BASE(0) && shader::VFD_VERTEX_BUFFER + 4 == REG_A6XX_VFD_VERTEX_BUFFER_BASE(1));
-static_assert(shader::SP_SHARED_CONSTANT_GFX == REG_A8XX_SP_SHARED_CONSTANT_GFX(0));
+static_assert(shader::SP_SHARED_CONSTANT_GFX == REG_A7XX_SP_SHARED_CONSTANT_GFX(0));
 static_assert(DrawCommand::plain == (CP_DRAW_INDX_OFFSET_0_VIS_CULL(USE_VISIBILITY) | CP_DRAW_INDX_OFFSET_0_SOURCE_SELECT(DI_SRC_SEL_AUTO_INDEX)));
 static_assert(DrawCommand::indices8 == (CP_DRAW_INDX_OFFSET_0_VIS_CULL(USE_VISIBILITY) | CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(INDEX4_SIZE_8_BIT)));
 static_assert(DrawCommand::indices16 == (CP_DRAW_INDX_OFFSET_0_VIS_CULL(USE_VISIBILITY) | CP_DRAW_INDX_OFFSET_0_INDEX_SIZE(INDEX4_SIZE_16_BIT)));

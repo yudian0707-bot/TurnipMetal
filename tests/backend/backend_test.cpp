@@ -1589,8 +1589,8 @@ static void aTileFunctionRunsForEveryTile(Queue *queue) {
             // Like the attachment of the draws: at an offset in tile memory, or where the picture is.
             const uint64_t set = (word(computeHeap + 2) | uint64_t(word(computeHeap + 3)) << 32) & ~63ull;
             const uint64_t surface = word(REG_A6XX_RB_MRT_BASE(0)) | uint64_t(word(REG_A6XX_RB_MRT_BASE(0) + 1)) << 32;
-            CHECK(tu_desc_get_addr<A7XX>(const_cast<uint32_t *>(descriptor(set, 0))) ==
-                  (mode == tileMemory ? word(REG_A6XX_RB_MRT_BASE_GMEM(0)) : surface));
+            const uint64_t gmemAddr = state(device).tu->physical_device->gmem_base + word(REG_A6XX_RB_MRT_BASE_GMEM(0));
+            CHECK(tu_desc_get_addr<A7XX>(const_cast<uint32_t *>(descriptor(set, 0))) == (mode == tileMemory ? gmemAddr : surface));
         });
         streams.run(fake::jobs.back());
         CHECK(dispatches && std::ranges::all_of(reached, [](int times) { return times == 1; }));

@@ -28,6 +28,7 @@ public:
 
     std::map<uint32_t, uint32_t> registers;
     uint32_t passes = CP_SET_DRAW_STATE__0_GMEM;       // whose draw states to run
+    uint32_t renderMode = 0;
 
 private:
     static const uint32_t *words(uint64_t iova, uint32_t dwords) {
@@ -81,8 +82,18 @@ private:
     }
 
     bool isOff(uint32_t condition) const {
-        const uint32_t predicate = (condition & CP_COND_REG_EXEC_0_PRED_BIT__MASK) >> CP_COND_REG_EXEC_0_PRED_BIT__SHIFT;
-        return (condition & CP_COND_REG_EXEC_0_MODE__MASK) == CP_COND_REG_EXEC_0_MODE(PRED_TEST) && off >> predicate & 1;
+        const uint32_t mode = condition & CP_COND_REG_EXEC_0_MODE__MASK;
+        if (mode == CP_COND_REG_EXEC_0_MODE(PRED_TEST)) {
+            const uint32_t predicate = (condition & CP_COND_REG_EXEC_0_PRED_BIT__MASK) >> CP_COND_REG_EXEC_0_PRED_BIT__SHIFT;
+            return off >> predicate & 1;
+        }
+        if (mode == CP_COND_REG_EXEC_0_MODE(RENDER_MODE)) {
+            if (renderMode == RM6_BIN_VISIBILITY) return !(condition & CP_COND_REG_EXEC_0_BINNING);
+            if (renderMode == RM6_BIN_RENDER_START || renderMode == RM6_BIN_END_OF_DRAWS || renderMode == RM6_BIN_RESOLVE)
+                return !(condition & CP_COND_REG_EXEC_0_GMEM);
+            if (renderMode == RM6_DIRECT_RENDER) return !(condition & CP_COND_REG_EXEC_0_SYSMEM);
+        }
+        return false;
     }
 
     void execute(const Packet &packet) {
@@ -134,6 +145,9 @@ private:
         case CP_CONTEXT_REG_BUNCH:
             for (size_t i = 0; i + 1 < p.size(); i += 2)
                 registers[p[i]] = p[i + 1];
+            break;
+        case CP_SET_MARKER:
+            renderMode = p[0] & A6XX_CP_SET_MARKER_0_MODE__MASK;
             break;
         }
     }

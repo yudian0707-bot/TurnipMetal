@@ -58,6 +58,7 @@ static void reach(uint32_t slot, uint64_t value) {
 static bool reached(const GpuPoint &point) { return page.slots[timelines.at(point.handle)] >= point.value; }
 
 static void bind(const Job &job) {
+    if (job.ranges.empty()) return;
     std::map<uint32_t, const char *> &bound = const_cast<Bo *>(byHandle(job.bind.bo))->bound;
     const Bo *memory = byHandle(job.bind.memory);
     for (const GpuBindRange &range : job.ranges)

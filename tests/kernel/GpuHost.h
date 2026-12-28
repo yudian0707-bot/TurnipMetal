@@ -39,6 +39,11 @@ inline void IOFree(void *p,size_t) {std::free(p);}
 #define IODeleteData(p,type,count) std::free(p)
 
 enum : size_t {Page=4096};
+#ifndef GPU_HOST_CPU_PAGE_SIZE
+#define GPU_HOST_CPU_PAGE_SIZE 4096
+#endif
+enum : size_t {CpuPage=GPU_HOST_CPU_PAGE_SIZE};
+static_assert(CpuPage>=Page && (CpuPage%Page)==0 && (CpuPage&(CpuPage-1))==0,"CpuPage must be a power-of-two multiple of Page");
 
 class OSObject {
 public:
@@ -52,12 +57,13 @@ class Ram {
     std::map<uint64_t,uint8_t *> pages_;
     uint64_t next_=UINT64_C(0x980000000);
 public:
-    uint64_t take(uint8_t *host,bool neighbour)
+    uint64_t takeBlock(uint8_t *host,bool neighbour)
     {
-        next_+=neighbour?Page:2*Page;
-        pages_[next_]=host;
+        next_+=neighbour?CpuPage:2*CpuPage;
+        for(size_t k=0;k<CpuPage/Page;++k)pages_[next_+k*Page]=host+k*Page;
         return next_;
     }
+    uint64_t take(uint8_t *host,bool neighbour) {return takeBlock(host,neighbour);}
     void give(uint64_t physical) {pages_.erase(physical);}
     uint8_t *at(uint64_t physical) const
     {
@@ -72,14 +78,19 @@ inline Ram ram;
 struct Pages {
     static inline Pages *newest;                       /* the last one made */
     uint8_t *bytes;
+    size_t logical_bytes;
     std::vector<uint64_t> physical;
     unsigned wired=0;
     bool read_only=false,contiguous=false,refused=false;   /* refused: nobody can wire them */
     std::function<void()> unwired;                     /* once, right after the last holder let go */
     IOOptionBits purge=kIOMemoryPurgeableNonVolatile;
-    explicit Pages(size_t size):bytes(static_cast<uint8_t *>(std::aligned_alloc(Page,size))),physical(size/Page)
+    explicit Pages(size_t size)
+        :bytes(static_cast<uint8_t *>(std::aligned_alloc(CpuPage,(size+CpuPage-1)&~size_t(CpuPage-1)))),
+         logical_bytes(size),
+         physical(((size+CpuPage-1)&~size_t(CpuPage-1))/Page)
     {
-        madvise(bytes,size,MADV_DONTNEED);             /* zeros, and resident only where it is used */
+        const size_t backing=(size+CpuPage-1)&~size_t(CpuPage-1);
+        madvise(bytes,backing,MADV_DONTNEED);          /* zeros, and resident only where it is used */
         newest=this;
     }
     ~Pages() {evict();std::free(bytes);}
@@ -87,7 +98,11 @@ struct Pages {
     Pages &operator=(const Pages &)=delete;
     void populate()
     {
-        for(size_t i=0;i<physical.size();++i)if(!physical[i])physical[i]=ram.take(bytes+i*Page,contiguous && i);
+        const size_t sub=CpuPage/Page;
+        for(size_t i=0;i<physical.size();i+=sub)if(!physical[i]) {
+            const uint64_t base=ram.takeBlock(bytes+i*Page,contiguous && i);
+            for(size_t k=0;k<sub;++k)physical[i+k]=base+k*Page;
+        }
     }
     void evict()
     {
@@ -113,12 +128,12 @@ public:
     virtual ~IOMemoryDescriptor() {--descriptors_alive;}
     void retain() {++references_;}
     void release() {if(!--references_)delete this;}
-    size_t getLength() const {return pages->physical.size()*Page;}
+    size_t getLength() const {return pages->logical_bytes;}
     static IOMemoryDescriptor *withAddressRange(uint64_t address,uint64_t bytes,IOOptionBits options,task_t task)
     {
         const auto &at=static_cast<Task *>(task)->at;
         const auto found=at.find(address);
-        if(found==at.end() || found->second->physical.size()*Page<bytes || !(options&kIOMemoryPersistent))return nullptr;
+        if(found==at.end() || found->second->logical_bytes<bytes || !(options&kIOMemoryPersistent))return nullptr;
         return new IOMemoryDescriptor(found->second,options&3);
     }
     IOReturn prepare(IODirection d=kIODirectionNone)
@@ -147,7 +162,7 @@ public:
         *before=pages->purge;
         if(state==kIOMemoryPurgeableKeepCurrent)return kIOReturnSuccess;
         pages->purge=state;
-        if(state==kIOMemoryPurgeableEmpty && !pages->wired) {pages->evict();std::memset(pages->bytes,0,getLength());}
+        if(state==kIOMemoryPurgeableEmpty && !pages->wired) {pages->evict();std::memset(pages->bytes,0,pages->physical.size()*Page);}
         return kIOReturnSuccess;
     }
 };
@@ -160,8 +175,16 @@ class IOBufferMemoryDescriptor final:public IOMemoryDescriptor {
         return new IOBufferMemoryDescriptor(std::move(pages),options&3);
     }
 public:
-    static IOBufferMemoryDescriptor *inTaskWithOptions(task_t,IOOptionBits options,size_t bytes,size_t) {return make(options,bytes);}
-    static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(task_t,IOOptionBits options,size_t bytes,uint64_t) {return make(options,bytes);}
+    static IOBufferMemoryDescriptor *inTaskWithOptions(task_t,IOOptionBits options,size_t bytes,size_t align)
+    {
+        if((bytes%CpuPage) || align!=CpuPage)std::abort();
+        return make(options,bytes);
+    }
+    static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(task_t,IOOptionBits options,size_t bytes,uint64_t mask)
+    {
+        if((bytes%CpuPage) || (mask&(CpuPage-1)))std::abort();
+        return make(options,bytes);
+    }
     void *getBytesNoCopy() {return pages->bytes;}
 };
 class IOMemoryMap {

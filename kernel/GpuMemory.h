@@ -18,8 +18,9 @@ enum GpuCacheOperation {GpuCacheClean,GpuCacheCleanInvalidate,GpuCacheInvalidate
 IOReturn GpuCacheMaintain(void *mapping,size_t bytes,GpuCacheOperation);
 /* Every CPU mapping of the pages becomes write-combined, or cacheable again. */
 IOReturn GpuCacheSetWriteCombined(const GpuSpan *,size_t count,bool write_combined);
-/* The kernel runs on 4 KiB pages. */
+/* The kernel runs on 4 KiB or 16 KiB pages (SMMU stays 4 KiB). */
 bool GpuCpuPagesFit();
+size_t GpuCpuPageSize();
 
 enum class GpuPurge {Keep,Volatile,Empty};
 
@@ -30,10 +31,13 @@ class GpuMemory final {
     IOMemoryDescriptor *shared_=nullptr;               /* a client's or somebody else's */
     void *mapping_=nullptr;
     GpuSpan *spans_=nullptr;
-    size_t bytes_=0,first_=0,span_count_=0,span_capacity_=0;
+    GpuSpan *backing_spans_=nullptr;                   /* CPU-page-aligned backing runs for buffer_ */
+    size_t bytes_=0,backing_bytes_=0,first_=0,span_count_=0,span_capacity_=0;
+    size_t backing_span_count_=0,backing_span_capacity_=0;
     unsigned bits_=0;
     bool wired_=false,read_only_=false,write_combined_=false;
     IOReturn lookUp(IOMemoryDescriptor *,bool contiguous);
+    IOReturn lookUpBacking(IOBufferMemoryDescriptor *,bool contiguous,size_t cpu);
     void forgetSpans();
 public:
     GpuMemory()=default;

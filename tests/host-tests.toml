@@ -40,6 +40,24 @@ for t in gpu-device sparse-memory; do
 done
 '''
 
+# The kernel core on Adreno 740 with 16 KiB CPU / 4 KiB GPU hybrid paging (sheng).
+[[test]]
+name = "kernel-a740-16k"
+paths = ["kernel/", "gpu_abi.h", "tests/kernel/"]
+run = '''
+mkdir -p "$OUT/host/IOKit" "$OUT/host/libkern/c++" "$OUT/obj"
+for h in IOKit/{IOTypes,IOReturn,IOLib,IOBufferMemoryDescriptor}.h libkern/c++/OSObject.h; do echo '#include "GpuHost.h"' > "$OUT/host/$h"; done
+flags="-O1 -DGPU_HOST_TEST -DGPU_HOST_CPU_PAGE_SIZE=16384 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -isystem $OUT/host -Itests/kernel/a740 -Itests/kernel -Ikernel/a740 -Ikernel -Ikernel/ArmSmmu4K -I."
+for f in kernel/ArmSmmu4K/*.c; do cc -std=c11 $flags -c "$f" -o "$OUT/obj/$(basename "$f" .c).o"; done
+for f in kernel/Gpu{Device,Memory,Residency,Scheduler,Space,SurfaceCache}.cpp kernel/a740/A740{Ring,Rings}.cpp tests/kernel/HostSched.cpp; do
+  c++ -std=c++23 $flags -c "$f" -o "$OUT/obj/$(basename "$f" .cpp).o"
+done
+for t in gpu-device sparse-memory; do
+  c++ -std=c++23 $flags tests/kernel/$t.cpp "$OUT/obj/"*.o -pthread -o "$OUT/t"
+  ASAN_OPTIONS=detect_leaks=0 "$OUT/t"
+done
+'''
+
 [[test]]
 name = "page-tables"
 paths = ["kernel/ArmSmmu4K/", "tests/kernel/paged-boundaries.c"]

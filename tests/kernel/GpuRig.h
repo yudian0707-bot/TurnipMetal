@@ -7,8 +7,14 @@
 #include "IOSurfaceModel.h"
 
 bool GpuCpuPagesFit() {return true;}
+size_t GpuCpuPageSize() {return CpuPage;}
 IOReturn GpuCacheMaintain(void *,size_t,GpuCacheOperation) {return kIOReturnSuccess;}
-IOReturn GpuCacheSetWriteCombined(const GpuSpan *,size_t,bool) {return kIOReturnSuccess;}
+IOReturn GpuCacheSetWriteCombined(const GpuSpan *spans,size_t count,bool)
+{
+    CHECK(spans && count>0);
+    for(size_t i=0;i<count;++i)CHECK(spans[i].bytes>0 && !(spans[i].physical%CpuPage) && !(spans[i].bytes%CpuPage));
+    return kIOReturnSuccess;
+}
 
 class Rig : public Machine {
     static Rig *self(void *context) {return static_cast<Rig *>(context);}

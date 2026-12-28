@@ -7,12 +7,16 @@
 extern "C" boolean_t pmap_valid_address(uint64_t physical);
 extern "C" void pmap_set_cache_attributes(ppnum_t pn,unsigned int cacheattr);
 
+size_t GpuCpuPageSize() {return PAGE_SIZE;}
+
 bool GpuCpuPagesFit()
 {
     uint64_t tcr;
     __asm__ volatile("mrs %0, tcr_el1" : "=r"(tcr));
-    /* TG0 and TG1: 4 KiB. */
-    return PAGE_SIZE==GpuPageSize && vm_map_page_size(kernel_map)==int(GpuPageSize) && ((tcr>>14)&3)==0 && ((tcr>>30)&3)==2;
+    const unsigned tg0=(tcr>>14)&3u,tg1=(tcr>>30)&3u;
+    const bool fit4k=(PAGE_SIZE==4096 && tg0==0u && tg1==2u);
+    const bool fit16k=(PAGE_SIZE==16384 && tg0==2u && tg1==1u);
+    return (fit4k || fit16k) && vm_map_page_size(kernel_map)==int(PAGE_SIZE);
 }
 
 IOReturn GpuCacheMaintain(void *mapping,size_t bytes,GpuCacheOperation op)
@@ -41,11 +45,14 @@ IOReturn GpuCacheMaintain(void *mapping,size_t bytes,GpuCacheOperation op)
 
 IOReturn GpuCacheSetWriteCombined(const GpuSpan *spans,size_t count,bool write_combined)
 {
+    const size_t cpu=PAGE_SIZE;
     /* All of them first: a physically contiguous run can cross a hole in DRAM. */
+    for(size_t i=0;i<count;++i) {
+        if(!spans[i].bytes || ((spans[i].physical|spans[i].bytes)%cpu))return kIOReturnBadArgument;
+        for(uint64_t at=0;at<spans[i].bytes;at+=cpu)if(!pmap_valid_address(spans[i].physical+at))return kIOReturnBadArgument;
+    }
     for(size_t i=0;i<count;++i)
-        for(uint64_t at=0;at<spans[i].bytes;at+=GpuPageSize)if(!pmap_valid_address(spans[i].physical+at))return kIOReturnBadArgument;
-    for(size_t i=0;i<count;++i)
-        for(uint64_t at=0;at<spans[i].bytes;at+=GpuPageSize)
-            pmap_set_cache_attributes(ppnum_t((spans[i].physical+at)/GpuPageSize),write_combined?VM_WIMG_WCOMB:VM_WIMG_USE_DEFAULT);
+        for(uint64_t at=0;at<spans[i].bytes;at+=cpu)
+            pmap_set_cache_attributes(ppnum_t((spans[i].physical+at)/cpu),write_combined?VM_WIMG_WCOMB:VM_WIMG_USE_DEFAULT);
     return kIOReturnSuccess;
 }

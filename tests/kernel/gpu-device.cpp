@@ -1082,10 +1082,26 @@ static void clocks()
     }
 }
 
+static void hybridKernelMemory()
+{
+    GpuMemory mem;
+    CHECK(!mem.allocate(Page,36,false));
+    CHECK(mem.bytes()==Page && mem.spanCount()==1 && mem.spans()[0].bytes==Page && !(mem.spans()[0].physical%CpuPage));
+    CHECK(!mem.makeWriteCombined());
+    mem.release();
+    GpuMemory sqe;
+    CHECK(!sqe.allocate(76u*1024u,36,false));
+    CHECK(sqe.bytes()==76u*1024u);
+    uint64_t total=0;
+    for(size_t i=0;i<sqe.spanCount();++i)total+=sqe.spans()[i].bytes;
+    CHECK(total==76u*1024u && !sqe.makeWriteCombined());
+    sqe.release();
+}
+
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
-    memory();closing();imports();budget();purgeable();purgeRace();surfaces();surfacePages();
+    memory();hybridKernelMemory();closing();imports();budget();purgeable();purgeRace();surfaces();surfacePages();
     order();surfaceOrder();promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();waiting();sharedEvents();dying();
     recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();
     HostShutdown();

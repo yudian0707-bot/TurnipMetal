@@ -92,9 +92,17 @@ public:
 };
 OSDefineMetaClassAndFinalStructors(GpuEventPort,OSObject)
 
-/* The sandbox profiles of the system's programs let them open a class of this name. */
-class AGXDeviceUserClient final : public IOUserClient {
-    OSDeclareFinalStructors(AGXDeviceUserClient)
+#ifndef GPU_USER_CLIENT_CLASS
+#define GPU_USER_CLIENT_CLASS AGXDeviceUserClient
+#endif
+#define GPU_DECLARE_FINAL(cls) OSDeclareFinalStructors(cls)
+#define GPU_DEFINE_FINAL(cls,super) OSDefineMetaClassAndFinalStructors(cls,super)
+
+template<class T> static void copyIn(const void *in,T *v) {memcpy(v,in,sizeof *v);}
+
+/* The sandbox profiles of the system's programs let them open a class of this name (or a configured subclass name). */
+class GPU_USER_CLIENT_CLASS final : public IOUserClient {
+    GPU_DECLARE_FINAL(GPU_USER_CLIENT_CLASS)
     task_t task_=nullptr;
     GpuConnection *connection_=nullptr;
     IOMemoryMap *page_=nullptr;
@@ -107,13 +115,13 @@ public:
     void free() APPLE_KEXT_OVERRIDE;
     IOReturn externalMethod(uint32_t selector,IOExternalMethodArguments *,IOExternalMethodDispatch *,OSObject *,void *) APPLE_KEXT_OVERRIDE;
 };
-OSDefineMetaClassAndFinalStructors(AGXDeviceUserClient,IOUserClient)
+GPU_DEFINE_FINAL(GPU_USER_CLIENT_CLASS,IOUserClient)
 
-IOReturn AGXDeviceUserClient::mount(task_t task)
+IOReturn GPU_USER_CLIENT_CLASS::mount(task_t task)
 {
     task_=task;
     if(gDevice->lost())return kIOReturnNotResponding;
-    auto *page=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,GpuPageBytes,GpuPageSize);
+    auto *page=IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task,kIODirectionInOut,GpuPageBytes,GpuPageBytes);
     if(!page)return kIOReturnNoMemory;
     memset(page->getBytesNoCopy(),0,GpuPageBytes);
     char name[32]={};
@@ -122,30 +130,30 @@ IOReturn AGXDeviceUserClient::mount(task_t task)
     if(!connection_) {page->release();return kIOReturnNoMemory;}
     return (page_=page->createMappingInTask(task,0,kIOMapAnywhere|kIOMapReadOnly))?kIOReturnSuccess:kIOReturnNoMemory;
 }
-void AGXDeviceUserClient::close()
+void GPU_USER_CLIENT_CLASS::close()
 {
     if(__atomic_exchange_n(&closed_,1,__ATOMIC_ACQ_REL))return;
     if(connection_)gDevice->close(connection_);
 }
-IOReturn AGXDeviceUserClient::clientClose()
+IOReturn GPU_USER_CLIENT_CLASS::clientClose()
 {
     close();
     terminate();
     return kIOReturnSuccess;
 }
-void AGXDeviceUserClient::free()
+void GPU_USER_CLIENT_CLASS::free()
 {
     if(connection_)gDevice->forget(connection_);
     OSSafeReleaseNULL(page_);
     IOUserClient::free();
 }
-IOReturn AGXDeviceUserClient::externalMethod(uint32_t selector,IOExternalMethodArguments *a,IOExternalMethodDispatch *,OSObject *,void *)
+IOReturn GPU_USER_CLIENT_CLASS::externalMethod(uint32_t selector,IOExternalMethodArguments *a,IOExternalMethodDispatch *,OSObject *,void *)
 {
     if(!a || a->scalarInputCount || a->scalarOutputCount || a->structureInputDescriptor || a->structureOutputDescriptor)
         return kIOReturnBadArgument;
     return call(selector,a->structureInput,a->structureInputSize,a->structureOutput,a->structureOutputSize);
 }
-IOReturn AGXDeviceUserClient::call(uint32_t method,const void *in,uint32_t in_bytes,void *out,uint32_t out_bytes)
+IOReturn GPU_USER_CLIENT_CLASS::call(uint32_t method,const void *in,uint32_t in_bytes,void *out,uint32_t out_bytes)
 {
     enum : uint16_t {Arrays=UINT16_MAX};               /* a header and its arrays, which the device measures */
     static const struct {uint16_t in,out;} sizes[GpuMethodCount]={
@@ -155,7 +163,6 @@ IOReturn AGXDeviceUserClient::call(uint32_t method,const void *in,uint32_t in_by
         {sizeof(GpuWindowImage),sizeof(GpuWindowImage)},{Arrays,sizeof(GpuSubmitted)}};
     if(method>=GpuMethodCount)return kIOReturnUnsupported;
     if((sizes[method].in!=Arrays && in_bytes!=sizes[method].in) || out_bytes!=sizes[method].out)return kIOReturnBadArgument;
-    const auto request=[in]<class T>(T *v) {memcpy(v,in,sizeof *v);};
     const auto reply=[out](const auto &v) {memcpy(out,&v,sizeof v);return kIOReturnSuccess;};
     IOReturn status;
     switch(method) {
@@ -168,13 +175,13 @@ IOReturn AGXDeviceUserClient::call(uint32_t method,const void *in,uint32_t in_by
     case GpuMethodBoCreate: {
         GpuBoCreate create;
         GpuBoCreated created;
-        request(&create);
+        copyIn(in,&create);
         status=gDevice->createBo(connection_,task_,create,&created);
         return status?status:reply(created);
     }
     case GpuMethodBoState: {
         GpuBoState state;
-        request(&state);
+        copyIn(in,&state);
         status=gDevice->setBoState(connection_,state,&state.state);
         return status?status:reply(state);
     }
@@ -186,7 +193,7 @@ IOReturn AGXDeviceUserClient::call(uint32_t method,const void *in,uint32_t in_by
     case GpuMethodEventCreate: {
         GpuEventCreate create;
         GpuEventCreated created;
-        request(&create);
+        copyIn(in,&create);
         if(create.zero || (create.port && create.initial))return kIOReturnBadArgument;
         OSObject *named=nullptr;
         if(create.port && copyObjectForPortNameInTask(task_,create.port,&named)!=kIOReturnSuccess)return kIOReturnBadArgument;
@@ -197,7 +204,7 @@ IOReturn AGXDeviceUserClient::call(uint32_t method,const void *in,uint32_t in_by
     }
     case GpuMethodEventExport: {
         GpuHandle event;
-        request(&event);
+        copyIn(in,&event);
         GpuTimeline *timeline=gDevice->copyEvent(connection_,event.handle);
         if(!timeline)return kIOReturnBadArgument;
         auto *port=GpuEventPort::with(timeline);
@@ -209,7 +216,7 @@ IOReturn AGXDeviceUserClient::call(uint32_t method,const void *in,uint32_t in_by
     }
     case GpuMethodEventSignal: {
         GpuPoint point;
-        request(&point);
+        copyIn(in,&point);
         return gDevice->signal(connection_,point);
     }
     case GpuMethodSubmit:
@@ -222,19 +229,19 @@ IOReturn AGXDeviceUserClient::call(uint32_t method,const void *in,uint32_t in_by
     case GpuMethodWait: return gDevice->wait(connection_,in,in_bytes);
     case GpuMethodWindow: {
         GpuWindow window;
-        request(&window);
+        copyIn(in,&window);
         status=GpuFindWindow(task_,&window);
         return status?status:reply(window);
     }
     case GpuMethodWindowImage: {
         GpuWindowImage image;
-        request(&image);
+        copyIn(in,&image);
         status=GpuSetWindowImage(task_,&image);
         return status?status:reply(image);
     }
     default: {
         GpuHandle object;
-        request(&object);
+        copyIn(in,&object);
         return gDevice->closeHandle(connection_,object.handle);
     }
     }
@@ -246,7 +253,7 @@ IOReturn GpuNewUserClient(IOService *provider,task_t task,void *security,uint32_
     if(!gDevice)return kIOReturnNotReady;
     if(type==GpuWindowOpenType)return GpuNewWindowClient(provider,task,security,properties,handler);
     if(type!=GpuOpenType)return kIOReturnUnsupported;
-    auto *client=new AGXDeviceUserClient;
+    auto *client=new GPU_USER_CLIENT_CLASS;
     if(!client)return kIOReturnNoMemory;
     IOReturn status=client->initWithTask(task,security,type,properties)?client->mount(task):kIOReturnNoResources;
     if(!status && !client->attach(provider))status=kIOReturnNoResources;

@@ -309,6 +309,7 @@ def main():
         'PYTHONDONTWRITEBYTECODE': '1',
         'PYTHONHASHSEED': '1',
         'ZERO_AR_DATE': '1',
+        'SDKROOT': str(sdk),
         'TOOLCHAIN': toolchain,
         'CCACHE_DIR': str(ccache_dir),
         'CCACHE_MAXSIZE': '8G',

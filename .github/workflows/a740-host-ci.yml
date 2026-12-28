@@ -35,7 +35,7 @@ jobs:
 
       - name: Fast host tests
         run: |
-          python3 tools/test kernel page-tables hazards retirement notifications pipeline-variants conformance build-trees
+          python3 tools/test kernel kernel-a740 page-tables hazards retirement notifications pipeline-variants conformance build-trees
 
       - name: Restore pinned Mesa source
         id: mesa-cache

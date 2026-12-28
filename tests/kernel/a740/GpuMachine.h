@@ -11,12 +11,12 @@
 class Machine : public GpuModel {
     enum : uint64_t {
         GpuPoolStart = UINT64_C(1) << 29,
-        GpuSmmuInfoIova = UINT64_C(0x100000),
-        GpuPostambleIova = UINT64_C(0x101000),
-        GpuRingIova = UINT64_C(0x200000),
-        GpuMemptrsIova = UINT64_C(0x280000),
+        GpuSmmuInfoIova = UINT64_C(0x2000000),
+        GpuPostambleIova = UINT64_C(0x2001000),
+        GpuRingIova = UINT64_C(0x2100000),
+        GpuMemptrsIova = UINT64_C(0x2180000),
         GpuRecordStride = UINT64_C(0x500000),
-        GpuRecordIova = UINT64_C(0x1000000),
+        GpuRecordIova = UINT64_C(0x3000000),
         Asid = 1
     };
     enum : uint32_t { RingWords = A740_RING_BYTES / 4u };

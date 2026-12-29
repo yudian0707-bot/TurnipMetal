@@ -125,14 +125,18 @@ void addResult(VkCommandBuffer commands, VkQueryPool pool, uint32_t query, uint6
     tu_cs_emit_qw(cs, scratch);
 }
 
-// As tu_CmdWriteTimestamp2 does it.
+// As tu_CmdWriteTimestamp2 does it (CP_BARRIER 0x59 is A8XX-only; A7XX uses CP_WAIT_FOR_ME after WFI).
 void writeTimestamp(VkCommandBuffer commands, uint64_t to, bool afterWork) {
     tu_cmd_buffer *cmd = tu_cmd_buffer_from_handle(commands);
     tu_cs *cs = cmd->state.pass ? &cmd->draw_cs : &cmd->cs;
     if (afterWork) {
         tu_cs_emit_wfi(cs);
-        tu_cs_emit_pkt7(cs, CP_BARRIER, 1);
-        tu_cs_emit(cs, 1);
+        if (cmd->device->physical_device->info->chip >= A8XX) {
+            tu_cs_emit_pkt7(cs, CP_BARRIER, 1);
+            tu_cs_emit(cs, 1);
+        } else {
+            tu_cs_emit_pkt7(cs, CP_WAIT_FOR_ME, 0);
+        }
     }
     cs->reg_to_mem(to, CP_ALWAYS_ON_COUNTER(A7XX));
 }

@@ -32,7 +32,7 @@ public:
     static constexpr uint64_t InterruptNs = 1000000;
     static constexpr uint64_t SwitchNs = 5000000000;
     static constexpr uint64_t NudgeIntervalNs = 2000000;
-    static constexpr uint32_t MaxSwitchNudges = 4u;
+    static constexpr uint32_t MaxSwitchNudges = 16u;
 
     IOReturn attach(const A740RingIo &, const A740GpuBuffer *buffers, uint64_t ttbr0);
     void restart();

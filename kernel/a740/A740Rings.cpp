@@ -237,6 +237,15 @@ IOReturn A740Rings::leave(unsigned to)
             __atomic_fetch_add(&total_nudges_, 1u, __ATOMIC_RELAXED);
         }
     }
+    /* Always arm a fast 2ms follow-up check while switching_ is set so a ring that drains
+     * right before STOP latches never waits 1s for tick(). */
+    if (!status) {
+        const uint64_t checkAt = asked_ + GpuNsToAbs(NudgeIntervalNs);
+        if (!alarm_at_ || checkAt < alarm_at_) {
+            alarm_at_ = checkAt;
+            GpuCallEnterDelayed(alarm_, checkAt);
+        }
+    }
     return status;
 }
 
@@ -247,16 +256,31 @@ bool A740Rings::arrived()
         return false;
     if (cntl & A740_CP_CONTEXT_SWITCH_CNTL_STOP) {
         const uint64_t now = GpuNow();
-        if (!busy(current_) && nudges_ < MaxSwitchNudges &&
+        A740Ring &ring = ring_[current_];
+        uint32_t hwRptr = 0u;
+        /* Check hardware ring drain (CP_RB_RPTR == given_), not software !busy(current_):
+         * new submissions to current_ while switching_ == 1 advance next_/issued_ without
+         * writing CP_RB_WPTR, which previously masked hardware idleness and deadlocked sw=1. */
+        const bool hwIdle = !io_.read32(io_.cookie, A740_CP_RB_RPTR, &hwRptr) && hwRptr == ring.given();
+        if (hwIdle && nudges_ < MaxSwitchNudges &&
             now > last_nudge_ && (now - last_nudge_) >= GpuNsToAbs(NudgeIntervalNs)) {
-            A740Ring &ring = ring_[current_];
-            if (!ring.writeFenced(A740_CP_CONTEXT_SWITCH_CNTL, 0u, 1, A740_AHB_FENCE_STATUS_WRITEDROPPED1) &&
+            const IOReturn kick =
+                !ring.writeFenced(A740_CP_CONTEXT_SWITCH_CNTL, 0u, 1, A740_AHB_FENCE_STATUS_WRITEDROPPED1) &&
                 !ring.writeFenced(A740_CP_CONTEXT_SWITCH_CNTL, A740_CP_CONTEXT_SWITCH_CNTL_VALUE, 1,
-                                  A740_AHB_FENCE_STATUS_WRITEDROPPED1) &&
-                !ring.nudgeYield()) {
+                                  A740_AHB_FENCE_STATUS_WRITEDROPPED1)
+                ? (ring.writeIndex() != ring.given() ? ring.catchUp() : ring.nudgeYield())
+                : kIOReturnIOError;
+            if (!kick) {
                 last_nudge_ = now;
                 ++nudges_;
                 __atomic_fetch_add(&total_nudges_, 1u, __ATOMIC_RELAXED);
+            }
+        }
+        if (nudges_ < MaxSwitchNudges) {
+            const uint64_t checkAt = now + GpuNsToAbs(NudgeIntervalNs);
+            if (!alarm_at_ || checkAt < alarm_at_) {
+                alarm_at_ = checkAt;
+                GpuCallEnterDelayed(alarm_, checkAt);
             }
         }
         return false;

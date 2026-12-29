@@ -323,7 +323,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
        cmd->state.compute_load_state = pipeline->load_state;
        return;
     }
-@@ -7700,6 +7814,12 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
+@@ -7700,6 +7814,17 @@ tu_CmdBeginRendering(VkCommandBuffer commandBuffer,
     tu_setup_dynamic_render_pass(cmd, pRenderingInfo);
     tu_setup_dynamic_framebuffer(cmd, pRenderingInfo);
  
@@ -331,12 +331,17 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 +   if (cmd->state.pass_blocks.count) {
 +      cmd->dynamic_pass.allow_ib2_skipping = false;
 +      cmd->dynamic_pass.has_cond_load_store = false;
++      /* Pre-A8XX storage image ldib/stib cannot address TILE6_2 GMEM attachments. */
++      if (cmd->device->physical_device->info->chip < A8XX) {
++         cmd->state.rp.disable_gmem = true;
++         cmd->state.rp.force_render_mode_reason = "Tile dispatches on pre-A8XX";
++      }
 +   }
 +
     cmd->state.pass = &cmd->dynamic_pass;
     cmd->state.subpass = &cmd->dynamic_subpasses[0];
     cmd->state.framebuffer = &cmd->dynamic_framebuffer;
-@@ -10604,7 +10724,9 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+@@ -10604,7 +10729,9 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
         (info->blocks[0] == 0 || info->blocks[1] == 0 || info->blocks[2] == 0))
        return;
  
@@ -393,7 +398,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
  
     const uint32_t *num_groups = info->blocks;
  
-@@ -10827,7 +10955,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+@@ -10827,7 +10960,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
     }
  
     if (info->indirect) {
@@ -402,7 +407,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
                                     const_cast<char *>(shader->variant->blake3_str));
  
        if (info->unaligned) {
-@@ -10844,13 +10972,13 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+@@ -10844,13 +10977,13 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
  
        }
  
@@ -418,7 +423,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
                            info->unaligned, local_size[0], local_size[1],
                            local_size[2], info->blocks[0], info->blocks[1],
                            info->blocks[2], const_cast<char *>(shader->variant->blake3_str));
-@@ -10872,7 +11000,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+@@ -10872,7 +11005,7 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
           tu_cs_emit(cs, CP_EXEC_CS_3_NGROUPS_Z(info->blocks[2]));
        }
  
@@ -427,7 +432,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     }
  
     /* For the workaround above, because it's using the "wrong" context for
-@@ -10889,6 +11017,43 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+@@ -10889,6 +11022,43 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
  }
  TU_GENX(tu_dispatch);
  

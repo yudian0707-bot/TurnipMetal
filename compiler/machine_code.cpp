@@ -120,7 +120,23 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
             k.dynamic_renderpass = true;
             k.read_only_input_attachments = uint16_t(~BITFIELD_MASK(TU_DYN_INPUT_ATT_OFFSET + MAX_RTS));
         }
-        tu_shader_key_subgroup_size(&k, false, false, nullptr, &compiler);
+        const bool needsFixedWave = stage.threadExecutionWidth != 0 || [&] {
+            nir_foreach_function_impl(impl, s)
+                nir_foreach_block(block, impl)
+                    nir_foreach_instr(instruction, block)
+                        if (instruction->type == nir_instr_type_intrinsic) {
+                            auto *i = nir_instr_as_intrinsic(instruction);
+                            if (nir_intrinsic_has_semantic(i, NIR_INTRINSIC_SUBGROUP) ||
+                                (i->intrinsic == nir_intrinsic_barrier && nir_intrinsic_execution_scope(i) == SCOPE_SUBGROUP))
+                                return true;
+                        }
+            return false;
+        }();
+        const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo fixedWave = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+            .requiredSubgroupSize = state->info.threadsize_base,
+        };
+        tu_shader_key_subgroup_size(&k, false, false, needsFixedWave ? &fixedWave : nullptr, &compiler);
         const unsigned width = state->info.threadsize_base * (k.real_wavesize == IR3_DOUBLE_ONLY ? 2 : 1);
         s->info.api_subgroup_size = s->info.min_subgroup_size = s->info.max_subgroup_size = width;
         if (stage.threadExecutionWidth) splitWaves(s, width, stage.threadExecutionWidth);

@@ -1,18 +1,24 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Where the time of Metal work goes, through the public API.
 //
-//   metal-bench [--driver BUNDLE] [submits | encoding | passes | layers | meshes | memory | pipelines]...
+//   metal-bench [--plain] [submits | encoding | passes | layers | meshes | memory | pipelines]...
+//   metal-bench --compare BEFORE.txt AFTER.txt
 //
-// Without a section all of them run. --driver measures that driver bundle's device, loaded into this program only. A line has a name,
-// the median, the 5th and 95th percentiles and the number of samples. Hold the GPU's clock still for numbers that are compared: the
+// Without a section all of them run. A line has a name, the median, the 5th and 95th percentiles and the number of samples; with
+// --plain the name, the median and the unit, a tab between them. Hold the GPU's clock still for numbers that are compared: the
 // line "clock" times one fixed piece of arithmetic before and after each section, and moves when the clock does.
+//
+// --compare reads what --plain printed in seven runs of each of two drivers, a blank line after each run, and prints the lines that
+// differ. It exits with 1 when one got worse.
 //
 // Metal has no way to ask for the time of one render pass on a device without stage counters. "passes" therefore times command buffers
 // of one and of five equal passes: each of the other four costs a quarter of the difference.
 #import "MetalDevice.h"
+#include "Compare.h"
 #import <IOSurface/IOSurface.h>
 
 #include <algorithm>
+#include <fstream>
 #include <array>
 #include <spawn.h>
 #include <string>
@@ -27,6 +33,7 @@ namespace {
 
 id<MTLDevice> device;
 id<MTLCommandQueue> queue;
+bool plain;                                              // for compare(): the form that Compare.h reads
 
 [[noreturn]] void quit(NSString *what, NSError *error = nil) {
     fprintf(stderr, "%s: %s\n", what.UTF8String, error.localizedDescription.UTF8String ?: "no reason given");
@@ -51,7 +58,8 @@ public:
     }
     double median() { return at(0.5); }
     void print(const std::string &name, double unit, const char *symbol) {
-        printf("%-58s %10.2f %s   %10.2f %10.2f   n %zu\n", name.c_str(), median() * unit, symbol, at(0.05) * unit, at(0.95) * unit, values.size());
+        if (plain) printf("%s\t%.9g\t%s\n", name.c_str(), median() * unit, symbol);
+        else printf("%-58s %10.2f %s   %10.2f %10.2f   n %zu\n", name.c_str(), median() * unit, symbol, at(0.05) * unit, at(0.95) * unit, values.size());
         fflush(stdout);
     }
 
@@ -745,7 +753,7 @@ void manyPipelines(uint32_t seed) {
     device.shouldMaximizeConcurrentCompilation = NO;
 }
 
-void pipelinesHereAndElsewhere(const char *program, NSString *driver) {
+void pipelinesHereAndElsewhere(const char *program) {
     double began = now();
     library();
     Samples compiling;
@@ -756,7 +764,7 @@ void pipelinesHereAndElsewhere(const char *program, NSString *driver) {
     pipelines(seed, "again");
     std::string again = std::to_string(seed);
     std::vector<const char *> arguments = {program};
-    if (driver) arguments.insert(arguments.end(), {"--driver", driver.UTF8String});
+    if (plain) arguments.push_back("--plain");
     arguments.insert(arguments.end(), {"--seed", again.c_str(), nullptr});
     pid_t process;
     int status, error = posix_spawn(&process, program, nullptr, nullptr, const_cast<char **>(arguments.data()), environ);
@@ -764,22 +772,37 @@ void pipelinesHereAndElsewhere(const char *program, NSString *driver) {
     manyPipelines(seed + 20);                                                 // behind those of pipelines()
 }
 
+// ---- compare
+
+int compare(const char *before, const char *after) {
+    Comparison comparison;
+    for (int driver = 0; driver < 2; driver++) {
+        const char *path = driver ? after : before;
+        std::ifstream printed(path);
+        if (!printed) quit([NSString stringWithFormat:@"cannot read %s", path]);
+        comparison.addRuns(driver, printed);
+    }
+    const auto result = comparison.result();
+    printf("%-58s %10s %10s\n%s", "medians of the runs (their range)", "before", "after", result.text.c_str());
+    if (!result.complete) quit([NSString stringWithFormat:@"each driver needs %d runs, and each run every line", Comparison::Runs]);
+    return result.worse != 0;
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
     @autoreleasepool {
-        NSString *driver;
         std::vector<std::string> sections;
         const char *seed = nullptr;
         for (int i = 1; i < argc; i++) {
             std::string argument = argv[i];
-            if (argument == "--driver" && i + 1 < argc) driver = @(argv[++i]);
+            if (argument == "--compare" && i + 3 == argc) return compare(argv[i + 1], argv[i + 2]);
+            else if (argument == "--plain") plain = true;
             else if (argument == "--seed" && i + 1 < argc) seed = argv[++i];
             else sections.push_back(argument);
         }
-        NSString *problem;
-        device = openMetalDevice(driver, &problem);
-        if (!device) quit(problem);
+        device = systemDevice();
+        if (!device) quit(@"the system has no Metal device");
         queue = [device newCommandQueue];
         if (seed) {
             library();
@@ -787,7 +810,7 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (sections.empty()) sections = {"submits", "encoding", "passes", "layers", "meshes", "memory", "pipelines"};
-        printf("device %s\n%-58s %10s      %10s %10s\n", device.name.UTF8String, "", "median", "5%", "95%");
+        if (!plain) printf("device %s\n%-58s %10s      %10s %10s\n", device.name.UTF8String, "", "median", "5%", "95%");
         for (const std::string &section : sections) {
             clockCheck();
             if (section == "submits") submits();
@@ -796,7 +819,7 @@ int main(int argc, char **argv) {
             else if (section == "layers") layers();
             else if (section == "meshes") meshes();
             else if (section == "memory") memory();
-            else if (section == "pipelines") pipelinesHereAndElsewhere(NSBundle.mainBundle.executablePath.UTF8String, driver);
+            else if (section == "pipelines") pipelinesHereAndElsewhere(NSBundle.mainBundle.executablePath.UTF8String);
             else quit([NSString stringWithFormat:@"there is no section %s", section.c_str()]);
         }
         clockCheck();

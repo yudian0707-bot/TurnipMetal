@@ -40,13 +40,12 @@ def main():
             *(['-fobjc-arc'] if source.suffix == '.mm' else []), '-c', source, '-o', made)
         return made
 
-    device = BENCH / 'MetalDevice.mm'
-    sources = [device, *(source for used in PROGRAMS.values() for source in used)]
+    sources = [source for used in PROGRAMS.values() for source in used]
     with ThreadPoolExecutor(int(os.environ.get('JOBS', '4'))) as pool:
         objects = dict(zip(sources, pool.map(compile_unit, sources)))
     for name, used in PROGRAMS.items():
         run(LD, '-arch', 'arm64e', '-platform_version', 'macos', '26.0', '26.1', '-syslibroot', SDK, '-o', output / name,
-            objects[device], *(objects[source] for source in used), *(a for f in FRAMEWORKS for a in ('-framework', f)), '-lobjc', '-lc++', '-lSystem')
+            *(objects[source] for source in used), *(a for f in FRAMEWORKS for a in ('-framework', f)), '-lobjc', '-lc++', '-lSystem')
         run('rcodesign', 'sign', '--config-file', '/dev/null', output / name)
 
 

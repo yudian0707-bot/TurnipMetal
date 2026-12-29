@@ -2,7 +2,7 @@
 // The time that structures of meshes take, and of a ray traced picture: 400 balls over a floor, which turn from frame to frame, with one
 // light, shadows and mirrors.
 //
-//   metal-rays [--driver BUNDLE] [--frames N] [--picture FILE.png]
+//   metal-rays [--frames N] [--picture FILE.png]
 //
 // A line has the median, the 5th and 95th percentiles of the GPU's time. The meshes are of 1, 8, 64 and 512 thousand triangles and move
 // before each build and each refit. A frame of the picture builds the structure of the instances and traces it at 1920 x 1200 in a kernel.
@@ -239,9 +239,8 @@ int main(int argc, char **argv) {
     @autoreleasepool {
         std::map<std::string, NSString *> options;
         for (int i = 1; i + 1 < argc; i += 2) options[argv[i]] = @(argv[i + 1]);
-        NSString *problem;
-        device = openMetalDevice(options["--driver"], &problem);
-        if (!device) quit(problem);
+        device = systemDevice();
+        if (!device) quit(@"the system has no Metal device");
         if (!device.supportsRaytracing) quit(@"the device has no ray tracing");
         queue = [device newCommandQueue];
         const int frames = std::max(options["--frames"].intValue, 0) ?: 120;

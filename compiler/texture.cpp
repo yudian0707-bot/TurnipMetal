@@ -220,7 +220,7 @@ Value sample(const Call &c) {
         nir_def *lod = nir_f2f32(b, o.next());
         if (level) op = nir_texop_txl, source(nir_tex_src_lod, lod);
         else if (!none) op = nir_texop_txb, source(nir_tex_src_bias, lod);
-        leastLod();
+        if (o.at < c.count()) leastLod();
         // Without derivatives a function samples the first level, moved by the bias.
         if (!level && c.t.entry.stage != shader::Stage::Fragment) {
             op = nir_texop_txl;
@@ -456,7 +456,7 @@ Value atomic(const Call &c) {
     auto change = [&] {
         return nir_image_heap_atomic(b, bits, i.slot, i.coordinate, zero, value, .image_dim = i.dim, .image_array = i.array, .format = format, .access = access, .atomic_op = *op);
     };
-    if (bits == 64) return c.atomic64(change), Value{};
+    if (bits == 64) return c.t.unlessHelper(bits, change), Value{};
     return {nir_vec4(b, change(), zero, zero, nir_imm_int(b, 1))};
 }
 

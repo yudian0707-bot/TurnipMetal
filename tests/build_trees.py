@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import runpy
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,15 @@ TOOLS = Path(__file__).resolve().parents[1] / 'tools'
 
 
 class BuildTrees(unittest.TestCase):
+    def test_shared_inputs_select_the_tests_that_build_them(self):
+        tests = tomllib.loads(Path(__file__).with_name('host-tests.toml').read_text())['test']
+        paths = {test['name']: tuple(test['paths']) for test in tests}
+        for name in ('compiler', 'backend'):
+            for source in ('nir_commands.h', 'tools/metal_backend.py', 'pins/mesa.lock.toml'):
+                with self.subTest(test=name, source=source):
+                    self.assertTrue(source.startswith(paths[name]))
+        self.assertTrue('SurfacePixels.h'.startswith(paths['backend']))
+
     def test_ninja_trees_start_over_with_another_toolchain_or_llvm(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

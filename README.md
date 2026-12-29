@@ -58,7 +58,7 @@
 | Metal 4 | ✅ | 命令队列、参数表、编译器、归档、屏障、时间戳、纹理视图池、张量与机器学习编码器 |
 | OpenGL、OpenCL | ✅ | 经系统自带的渲染器 |
 
-GPU 家族报告为 Apple 1–3、Mac 1–2、Common 1–3 与 Metal 4。各项的边界见[架构](docs/ARCHITECTURE.zh-CN.md#目前不支持)。
+GPU 家族报告为 Apple 1–3、Mac 1–2、Common 1–3 与 Metal 4。各项的边界见[架构](docs/ARCHITECTURE.md#目前不支持)。
 
 ## 性能
 
@@ -73,7 +73,7 @@ GPU 家族报告为 Apple 1–3、Mac 1–2、Common 1–3 与 Metal 4。各项�
 | MLX，Qwen3 0.6B（4 位量化） | 75 词/秒 |
 | MLX 单精度矩阵乘法，2048 × 2048 | 286 GFLOPS |
 
-测试方法见[测试](docs/TESTING.zh-CN.md)。
+测试方法见[测试](docs/TESTING.md)。
 
 ## 架构
 
@@ -124,11 +124,11 @@ flowchart TB
 | 提交一个任务并等它完成 | 204 µs | 67 µs | **32 µs** |
 | 适合 | 快速支持一款新 GPU | 针对单款 GPU 深度优化 | 完整的桌面系统，长期维护 |
 
-数据取自同一台平板，测试条件见[架构](docs/ARCHITECTURE.zh-CN.md)。
+数据取自同一台平板，测试条件见[架构](docs/ARCHITECTURE.md)。
 
 ## 移植
 
-一加平板 2 Pro、OPPO Pad 4 Pro 与 OnePlus Pad 3 直接安装 [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 即可，驱动已包含在内。其他设备从[移植指南](docs/PORTING.zh-CN.md)开始：
+一加平板 2 Pro、OPPO Pad 4 Pro 与 OnePlus Pad 3 直接安装 [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 即可，驱动已包含在内。其他设备从[移植指南](docs/PORTING.md)开始：
 
 | 目标 | 需要完成的部分 | 无需改动的部分 |
 | --- | --- | --- |
@@ -147,7 +147,7 @@ tools/test             # 不需要设备的全部测试
 
 ## 参与
 
-欢迎提交新设备、新芯片和新系统的移植。开始前请阅读[参与贡献](CONTRIBUTING.zh-CN.md)：核心代码不认识具体设备，声称支持的功能需要附上真机测试结果。
+欢迎提交新设备、新芯片和新系统的移植。开始前请阅读[参与贡献](CONTRIBUTING.md)：核心代码不认识具体设备，声称支持的功能需要附上真机测试结果。
 
 ## 致谢
 

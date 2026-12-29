@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // The life of a command buffer: its states, callbacks, order, and what it keeps alive.
 #import "../Gpu.h"
+#import <QuartzCore/CAMetalLayer.h>
 #include <atomic>
 #include <memory>
 #include <mutex>
@@ -100,6 +101,27 @@ CASE("commands.callback-order") {
                 at[3]);
         require(commands.error == nil, @"an error: %@", commands.error);
     }
+}
+
+CASE("commands.presented-handler-after-the-commit") {
+    // A client that counts its frames in flight asks each drawable to tell it, and may do so after the commit: no frame is lost.
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.device = device;
+    layer.drawableSize = CGSizeMake(64, 64);
+    auto presented = std::make_shared<std::atomic<int>>(0);
+    const int frames = 1000;
+    for (int frame = 0; frame < frames; frame++) {
+        @autoreleasepool {
+            id<CAMetalDrawable> drawable = [layer nextDrawable];
+            require(drawable, @"no drawable for frame %d", frame);
+            id<MTLCommandBuffer> commands = [queue commandBuffer];
+            [commands presentDrawable:drawable];
+            [commands commit];
+            [drawable addPresentedHandler:^(id<MTLDrawable>) { ++*presented; }];
+        }
+    }
+    for (int ms = 0; ms < 1000 && *presented < frames; ms++) usleep(1000);
+    require(*presented == frames, @"%d of %d frames told", presented->load(), frames);
 }
 
 CASE("commands.times") {

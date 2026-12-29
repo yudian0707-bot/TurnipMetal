@@ -1,0 +1,9 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+blank_issues_enabled: false
+contact_links:
+  - name: 安全问题 / Security vulnerability
+    url: https://github.com/yzddmr6/TurnipMetal/security/advisories/new
+    about: 私密报告漏洞 / Report a vulnerability privately
+  - name: 平板的其他问题 / Anything else about the tablet
+    url: https://github.com/yzddmr6/onepluspad-2pro-macos/issues/new/choose
+    about: 安装、显示、触控、充电等图形驱动以外的问题 / Installation, display, touch, charging and everything but the graphics driver

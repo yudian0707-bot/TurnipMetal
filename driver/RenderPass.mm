@@ -99,8 +99,11 @@ NSString *RenderPass::describe(MTLRenderPassDescriptor *descriptor) {
         if (!color.texture) continue;
         const AdrenoTexture *texture = (AdrenoTexture *)color.texture;
         const MTLPixelFormat pixelFormat = texture->_shape.pixelFormat;
+        const AdrenoTexture *resolve = (AdrenoTexture *)color.resolveTexture;
+        if (resolve && resolves(color.storeAction) && resolve->_tenBit != texture->_tenBit)
+            return @"samples of eight bits a colour to resolve to a frame of the compositor's, which has ten";
         if (!(texture->_features & VK_FORMAT_FEATURE_2_COLOR_ATTACHMENT_BIT) || texture->_aspects != VK_IMAGE_ASPECT_COLOR_BIT ||
-            texture->_format != format::info(pixelFormat).format)
+            (texture->_format != format::info(pixelFormat).format && !texture->_tenBit))
             return [NSString stringWithFormat:@"pixel format %lu as a colour attachment", pixelFormat];
         _color[i] = attachment(color);
         _color[i].clear = clearColor(color.clearColor, pixelFormat);
@@ -152,6 +155,13 @@ NSString *RenderPass::describe(MTLRenderPassDescriptor *descriptor) {
     _visibility = (AdrenoBuffer *)descriptor.visibilityResultBuffer;
     _accumulates = descriptor.visibilityResultType == MTLVisibilityResultTypeAccumulate;
     return nil;
+}
+
+uint8_t RenderPass::tenBitColors() const {
+    uint8_t colors = 0;
+    for (uint32_t i = 0; i < _colors; i++)
+        if (_color[i].texture && _color[i].texture->_tenBit) colors |= 1 << i;
+    return colors;
 }
 
 VkCommandBuffer RenderPass::beginPart(adreno::Device *gpu) const {

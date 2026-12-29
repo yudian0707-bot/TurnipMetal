@@ -242,8 +242,7 @@ def build_programs(output, sdk, sdk_ver, target_flags, tools, jobs):
         'metal-bench': [bench / 'Benchmark.mm'],
         'metal-rays': [bench / 'Rays.mm'],
     }
-    device = bench / 'MetalDevice.mm'
-    sources = [device, *(src for used in programs.values() for src in used)]
+    sources = [src for used in programs.values() for src in used]
     cxx = ([tools['ccache']] if tools['ccache'] else []) + [tools['clangxx']]
 
     def compile_unit(source):
@@ -257,7 +256,7 @@ def build_programs(output, sdk, sdk_ver, target_flags, tools, jobs):
     for name, used in programs.items():
         binary = programs_dir / name
         run(tools['ld'], '-arch', 'arm64e', '-platform_version', 'macos', DEPLOYMENT, sdk_ver, '-syslibroot', sdk,
-            '-o', binary, objects[device], *(objects[src] for src in used),
+            '-o', binary, *(objects[src] for src in used),
             *(arg for fw in PROGRAM_FRAMEWORKS for arg in ('-framework', fw)), '-lobjc', '-lc++', '-lSystem')
         codesign(binary)
     return programs_dir

@@ -10,8 +10,9 @@
 void HostAbort(std::thread::id thread);
 /* Threads currently waiting (asserted, not yet woken) on event. */
 unsigned HostWaiting(void *event);
-/* Thread calls: manual mode runs nothing by itself; HostRunCalls runs every pending call whose deadline passed (or all
- * pending ones with ignore_deadline) once, in the caller's thread, and returns how many ran. */
+/* Switching to manual mode waits for active calls to return and leaves pending calls for HostRunCalls.
+ * HostRunCalls runs every pending call whose deadline passed (or all pending ones with ignore_deadline)
+ * once in the caller's thread and returns how many ran. */
 void HostManualCalls(bool manual);
 unsigned HostRunCalls(bool ignore_deadline);
 /* Pending/started state and run count of one call. */

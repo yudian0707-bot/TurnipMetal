@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+"""The one gate for contributors, CI and the release: tools/pr-check of onepluspad-2pro-macos at the commit below, run on this repository. The
+options, the rules it holds commits to and its output are the same there and here.
+
+  tools/pr-check [--base REF] [--pr-body FILE] [--no-tests] [--release]
+  tools/pr-check --review [--base REF] [--pr-body FILE]
+  tools/pr-check --plan FILE [--base REF]
+
+What differs is how the host tests run: tools/test runs, at each commit, those the commit touches; for --release all of them at HEAD, where a
+skipped one fails. They run in a worktree kept in build/pr-check, beside its build directory, so that Mesa is built once."""
+from collections import defaultdict
+import hashlib
+import os
+from pathlib import Path
+import runpy
+import subprocess
+import tomllib
+import types
+import urllib.request
+
+URL = 'https://raw.githubusercontent.com/yzddmr6/onepluspad-2pro-macos/5bea1c180a4f1a48018a32a26e43470cb74ed686/'
+FILES = {  # with their SHA-256
+    'tools/pr-check': 'dd27992e9d11e07d93bec554824ca06710003d4afc4b1977c13434f962c140da',
+    '.github/review-prompt.md': '96a909c7ebdbb5bb6f86947227c6f4e997aa87adbbf550cc6c363cd5220b84d9',
+    'docs/contributing-examples.en.md': '52d47562652cb1a757f82c67bf1e1427ef9540cac2c425ff4d8a5d0ff2fe2b84',
+}
+
+
+def shared(path):
+    """A file of the main repository, downloaded once."""
+    kept = Path(os.environ.get('XDG_CACHE_HOME') or Path.home() / '.cache') / 'turnipmetal/pr-check' / FILES[path]
+    data = kept.read_bytes() if kept.is_file() else urllib.request.urlopen(URL + path, timeout=60).read()
+    if hashlib.sha256(data).hexdigest() != FILES[path]:
+        raise SystemExit(f'pr-check: {kept if kept.is_file() else URL + path} is not the file this script names')
+    if not kept.is_file():
+        kept.parent.mkdir(parents=True, exist_ok=True)
+        kept.write_bytes(data)
+    return data.decode()
+
+
+def run_tests(check, commits, diffs, release):
+    tree, build = check.ROOT / 'build/pr-check/tree', check.ROOT / 'build/pr-check/build'
+    build.mkdir(parents=True, exist_ok=True)
+    skipped = defaultdict(list)
+    for rev, short, _ in commits[-1:] if release else commits:
+        table = tomllib.loads(check.git('show', f'{rev}:tests/host-tests.toml'))['test']
+        changed = {path for file in diffs[rev] for path in (file.old, file.new)}
+        names = [test['name'] for test in table if release or any(check.touches(test, path) for path in changed)]
+        if (tree / '.git').is_file():
+            subprocess.run(['git', '-C', tree, 'checkout', '-q', '--force', '--detach', rev], check=True)
+        else:
+            check.git('worktree', 'prune')
+            check.git('worktree', 'add', '-q', '--detach', tree, rev)
+            (tree / 'build').symlink_to(build)
+        done = subprocess.run([tree / 'tools/test', 'format', 'headers', *names], cwd=tree, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                              text=True, errors='replace')
+        check.tests_run += len(names)
+        for line in done.stdout.splitlines():
+            if line.startswith('skip '):
+                skipped[line.removeprefix('skip ')].append(short)
+        if done.returncode:
+            tail = '\n    '.join(done.stdout.rstrip().splitlines()[-20:])
+            check.report('FAIL', 'tests', short, f'tools/test {" ".join(names)}: fix the code (not the test) until it passes. Last lines:\n    {tail}')
+    for test, shorts in skipped.items():
+        check.report('FAIL' if release else 'NOTE', 'tests', test.split(':')[0], f'skipped at {", ".join(shorts)}: {test.split(": ", 1)[1]}'
+                     + ('; a release skips none' if release else ''))
+
+
+def main():
+    check = types.ModuleType('pr_check')
+    check.__file__ = __file__
+    exec(compile(shared('tools/pr-check'), 'onepluspad-2pro-macos/tools/pr-check', 'exec'), check.__dict__)
+    for name in ('rule_file', 'plan_rule_file'):     # this repository's rules, and the main one's prompt and examples
+        own = getattr(check, name)
+        setattr(check, name, lambda base, path, own=own: shared(path) if path in FILES else own(base, path))
+    check.INPUTS = dict.fromkeys(runpy.run_path(str(check.ROOT / 'tools/test'))['NEEDS'], {})
+    check.check_tests = lambda commits, diffs, release: run_tests(check, commits, diffs, release)
+    check.main()
+
+
+if __name__ == '__main__':
+    main()

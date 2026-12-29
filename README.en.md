@@ -58,7 +58,7 @@ All Snapdragon 8 Elite devices have the same GPU and share one driver bundle. Th
 | Metal 4 | ✅ | Queues, argument tables, compiler, archives, barriers, timestamps, texture view pools, tensors and the machine learning encoder |
 | OpenGL, OpenCL | ✅ | Through the system's own renderers |
 
-The driver reports the GPU families Apple 1–3, Mac 1–2, Common 1–3 and Metal 4. [Architecture](docs/ARCHITECTURE.md#not-supported) has the exact limits of each area.
+The driver reports the GPU families Apple 1–3, Mac 1–2, Common 1–3 and Metal 4. [Architecture](docs/ARCHITECTURE.en.md#not-supported) has the exact limits of each area.
 
 ## Performance
 
@@ -73,7 +73,7 @@ OnePlus Pad 2 Pro, default settings, one version of the system and the driver:
 | MLX, Qwen3 0.6B (4-bit) | 75 tokens/s |
 | MLX single-precision matrix multiplication, 2048 × 2048 | 286 GFLOPS |
 
-[Testing](docs/TESTING.md) describes how these are measured.
+[Testing](docs/TESTING.en.md) describes how these are measured.
 
 ## Architecture
 
@@ -124,11 +124,11 @@ Three principles:
 | Submitting a job and waiting for it | 204 µs | 67 µs | **32 µs** |
 | Suited to | bringing up a new GPU quickly | deep tuning for one GPU | a complete desktop system, maintained for years |
 
-All measured on the same tablet; the conditions are in [Architecture](docs/ARCHITECTURE.md).
+All measured on the same tablet; the conditions are in [Architecture](docs/ARCHITECTURE.en.md).
 
 ## Porting
 
-On the OnePlus Pad 2 Pro, OPPO Pad 4 Pro and OnePlus Pad 3, install [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos); the driver is included. For anything else, start with the [porting guide](docs/PORTING.md):
+On the OnePlus Pad 2 Pro, OPPO Pad 4 Pro and OnePlus Pad 3, install [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos); the driver is included. For anything else, start with the [porting guide](docs/PORTING.en.md):
 
 | Target | What to provide | What stays as it is |
 | --- | --- | --- |
@@ -147,7 +147,7 @@ Builds on Linux with the toolchain in a container; the macOS SDK has to be taken
 
 ## Contributing
 
-Ports to new devices, chips and systems are welcome. Please read [Contributing](CONTRIBUTING.md) first: the core knows no particular device, and a feature that is claimed needs results from hardware.
+Ports to new devices, chips and systems are welcome. Please read [Contributing](CONTRIBUTING.en.md) first: the core knows no particular device, and a feature that is claimed needs results from hardware.
 
 ## Acknowledgements
 

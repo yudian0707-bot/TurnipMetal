@@ -37,6 +37,8 @@ bool readsSigns(const llvm::Instruction &i) {
 
 nir_def *lane(nir_builder *b, nir_def *x, unsigned n) { return n < x->num_components ? nir_channel(b, x, n) : nir_undef(b, 1, x->bit_size); }
 
+unsigned accessBy(const llvm::Instruction &i) { return (i.isVolatile() ? ACCESS_VOLATILE : 0) | (i.isAtomic() ? atomicAccess : 0); }
+
 uint32_t mathControl(const llvm::Instruction &instruction) {
     auto *op = dyn_cast<llvm::FPMathOperator>(&instruction);
     if (!op) return nir_fp_fast_math;
@@ -126,6 +128,8 @@ Translation Translator::run() {
 
 // ---- values
 
+nir_def *Translator::number(const llvm::Value *v) { return isBfloat(v->getType()) ? convertFloat(&b, def(v), v->getType(), llvm::Type::getFloatTy(v->getContext())) : def(v); }
+
 nir_def *Translator::fit(nir_def *x, llvm::Type *to, bool isSigned) {
     auto *g = type(to);
     unsigned count = glsl_get_vector_elements(g), bits = glsl_get_bit_size(g);
@@ -134,6 +138,7 @@ nir_def *Translator::fit(nir_def *x, llvm::Type *to, bool isSigned) {
     if (x->bit_size == bits) return x;
     if (x->bit_size == 1) return nir_b2iN(&b, x, bits);
     if (bits == 1) return nir_i2b(&b, x);
+    if (isBfloat(to)) return convertFloat(&b, x, llvm::Type::getFloatTy(to->getContext()), to);
     return to->isFPOrFPVectorTy() ? nir_f2fN(&b, x, bits) : isSigned ? nir_i2iN(&b, x, bits) : nir_u2uN(&b, x, bits);
 }
 
@@ -449,13 +454,14 @@ Value Translator::emit(const llvm::Instruction &i) {
     auto *t = i.getType();
     const unsigned bits = t->isPtrOrPtrVectorTy() ? 0 : heldBits(t->getScalarSizeInBits());
     if (auto *c = dyn_cast<llvm::CallInst>(&i)) return invoke(*c);
+    auto fp = [&](unsigned n) { return number(i.getOperand(n)); };
     switch (i.getOpcode()) {
-    case I::FAdd: return {nir_fadd(&b, x(0), x(1))};
-    case I::FSub: return {nir_fsub(&b, x(0), x(1))};
-    case I::FMul: return {nir_fmul(&b, x(0), x(1))};
-    case I::FDiv: return {cast<llvm::FPMathOperator>(i).hasAllowReciprocal() ? nir_fdiv(&b, x(0), x(1)) : precise::divide(&b, x(0), x(1))};
-    case I::FRem: return {nir_frem(&b, x(0), x(1))};
-    case I::FNeg: return {nir_fneg(&b, x(0))};
+    case I::FAdd: return {fit(nir_fadd(&b, fp(0), fp(1)), t)};
+    case I::FSub: return {fit(nir_fsub(&b, fp(0), fp(1)), t)};
+    case I::FMul: return {fit(nir_fmul(&b, fp(0), fp(1)), t)};
+    case I::FDiv: return {fit(cast<llvm::FPMathOperator>(i).hasAllowReciprocal() ? nir_fdiv(&b, fp(0), fp(1)) : precise::divide(&b, fp(0), fp(1)), t)};
+    case I::FRem: return {fmod(&b, x(0), x(1), t)};
+    case I::FNeg: return {fit(nir_fneg(&b, fp(0)), t)};
     case I::Add: return {nir_iadd(&b, x(0), x(1))};
     case I::Sub: return {nir_isub(&b, x(0), x(1))};
     case I::Mul: return {nir_imul(&b, x(0), x(1))};
@@ -469,7 +475,8 @@ Value Translator::emit(const llvm::Instruction &i) {
     case I::And: return {nir_iand(&b, x(0), x(1))};
     case I::Or: return {nir_ior(&b, x(0), x(1))};
     case I::Xor: return {nir_ixor(&b, x(0), x(1))};
-    case I::ICmp: case I::FCmp: return {compare(cast<llvm::CmpInst>(i), x(0), x(1))};
+    case I::ICmp: return {compare(cast<llvm::CmpInst>(i), x(0), x(1))};
+    case I::FCmp: return {compare(cast<llvm::CmpInst>(i), fp(0), fp(1))};
     case I::Select: return select(x(0), get(i.getOperand(1)), get(i.getOperand(2)), i.getType());
     case I::Trunc:
         if (bits == 1) return {nir_ine_imm(&b, nir_iand_imm(&b, x(0), 1), 0)};
@@ -477,10 +484,10 @@ Value Translator::emit(const llvm::Instruction &i) {
     case I::ZExt: return {convertNumber(&b, x(0), 'u', 'u', bits)};
     case I::SExt: return {convertNumber(&b, x(0), 's', 's', bits)};
     case I::FPTrunc: case I::FPExt: return {convertFloat(&b, x(0), i.getOperand(0)->getType(), t)};
-    case I::UIToFP: return {convertNumber(&b, x(0), 'u', 'f', bits)};
-    case I::SIToFP: return {convertNumber(&b, x(0), 's', 'f', bits)};
-    case I::FPToUI: return {convertNumber(&b, x(0), 'f', 'u', bits)};
-    case I::FPToSI: return {convertNumber(&b, x(0), 'f', 's', bits)};
+    case I::UIToFP: return {fit(convertNumber(&b, x(0), 'u', 'f', isBfloat(t) ? 32 : bits), t)};
+    case I::SIToFP: return {fit(convertNumber(&b, x(0), 's', 'f', isBfloat(t) ? 32 : bits), t)};
+    case I::FPToUI: return {convertNumber(&b, fp(0), 'f', 'u', bits)};
+    case I::FPToSI: return {convertNumber(&b, fp(0), 'f', 's', bits)};
     case I::PtrToInt: case I::IntToPtr: return {nir_u2uN(&b, x(0), t->isPointerTy() ? pointerBits(t) : bits)};
     case I::Freeze: case I::AddrSpaceCast: return get(i.getOperand(0));
     case I::BitCast: {
@@ -535,14 +542,26 @@ Value Translator::emit(const llvm::Instruction &i) {
     case I::Load: {
         auto &l = cast<llvm::LoadInst>(i);
         if (l.getPointerAddressSpace() == Resources && t->isPointerTy() && x(0)->bit_size == 64) return {readResource(x(0))};
-        return load(deref(l.getPointerOperand(), t, l.getAlign().value()), t, access(l.getPointerOperand(), layout.getTypeStoreSize(t)) | (l.isVolatile() ? ACCESS_VOLATILE : 0));
+        auto *cell = deref(l.getPointerOperand(), t, l.getAlign().value());
+        const unsigned how = access(l.getPointerOperand(), layout.getTypeStoreSize(t)) | accessBy(l);
+        return ordered(l.getOrdering(), cell->modes, [&] { return load(cell, t, how); });
     }
     case I::Store: {
         auto &s = cast<llvm::StoreInst>(i);
         auto *stored = s.getValueOperand()->getType();
-        store(deref(s.getPointerOperand(), stored, s.getAlign().value()), stored, get(s.getValueOperand()), s.isVolatile() ? ACCESS_VOLATILE : 0);
-        return {};
+        auto *cell = deref(s.getPointerOperand(), stored, s.getAlign().value());
+        return ordered(s.getOrdering(), cell->modes, [&] { return store(cell, stored, get(s.getValueOperand()), accessBy(s)), Value{}; });
     }
+    case I::AtomicRMW: {
+        auto &a = cast<llvm::AtomicRMWInst>(i);
+        return {change(a.getPointerOperand(), t, a.getOperation(), x(1), a.getOrdering(), accessBy(a))};
+    }
+    case I::AtomicCmpXchg: {
+        auto &a = cast<llvm::AtomicCmpXchgInst>(i);
+        nir_def *old = exchange(a.getPointerOperand(), a.getNewValOperand()->getType(), x(1), x(2), a.getMergedOrdering(), accessBy(a));
+        return {nullptr, {{old}, {nir_ieq(&b, old, x(1))}}};
+    }
+    case I::Fence: return ordered(cast<llvm::FenceInst>(i).getOrdering(), nir_var_mem_global, [] { return Value{}; });
     }
     throw Refusal(std::string("The instruction ") + i.getOpcodeName() + " is not supported");
 }

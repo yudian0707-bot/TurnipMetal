@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+name: 功能与移植建议 / Feature & Port Request
+description: 建议新增 Metal 功能、性能改进或对新芯片的支持（非故障报告）/ Propose a feature of Metal, a performance improvement or support for a chip
+labels: [enhancement]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        提交前请先查看[目前不支持](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/ARCHITECTURE.md#目前不支持)以及开放的 [Issues](https://github.com/yzddmr6/TurnipMetal/issues)，确认该项尚未在讨论中。若你准备亲自编写代码实现，请改用 **架构与设计提案 (RFC)** 模板。
+        Check [Not supported](https://github.com/yzddmr6/TurnipMetal/blob/main/docs/ARCHITECTURE.en.md#not-supported) and open [Issues](https://github.com/yzddmr6/TurnipMetal/issues) first. If you plan to implement it yourself, open an **Architecture & Design Proposal (RFC)** instead.
+  - type: dropdown
+    id: category
+    attributes:
+      label: 所属领域 / Domain
+      options:
+        - Metal 功能 / Feature of Metal
+        - 着色器编译 / Shader compilation
+        - 性能与内存 / Performance & Memory
+        - 移植到新的芯片或设备 / Port to a chip or device
+        - 构建、测试与文档 / Build, Tests & Docs
+    validations:
+      required: true
+  - type: textarea
+    id: motivation
+    attributes:
+      label: 目标场景与预期体验 / Use Case & Target Behavior
+      description: 哪个应用或程序需要它，现在失去什么，在真 Mac 上表现如何；性能建议请附实测数据 / Which application or program needs it, what is lost today, and how a real Mac behaves; measurements for a performance improvement
+    validations:
+      required: true
+  - type: textarea
+    id: reference
+    attributes:
+      label: 已知技术线索或参照（可选）/ Technical Context or Prior Art (Optional)
+      description: Metal 文档或功能集表的条款、Mesa 的相关代码或开源实现 / Clauses of the Metal documentation or feature set tables, related code of Mesa, or open-source implementations
+  - type: checkboxes
+    id: check
+    attributes:
+      label: 重复性与合规确认 / Deduplication & Compliance
+      options:
+        - label: 我已检索现有 Issues，且内容不含 Apple 专有二进制或设备私有标识 / I searched existing Issues, and included no Apple binaries or private device identifiers
+          required: true

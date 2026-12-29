@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Metal conformance: whether a device does what Metal documents, seen through the public API only.
 //
-//   metal-conformance [--driver BUNDLE] [--list | NAME...]
+//   metal-conformance [--list | NAME...]
 //
-// Without --driver it tests the system's device; with it, that driver bundle's device, loaded into this program only. NAME is a case
-// or a group ("draw", "draw.base-vertex"); without one every case runs except the group "fault", which hangs and faults the GPU on
-// purpose. Each case prints "PASS name time" or "FAIL name time reason". The exit status is 1 when any failed.
+// It tests the system's device. NAME is a case or a group ("draw", "draw.base-vertex"); without one every case runs except the group
+// "fault", which hangs and faults the GPU on purpose. Each case prints "PASS name time" or "FAIL name time reason". The exit status is 1
+// when any failed.
 #import "Case.h"
 #import "Gpu.h"
 #import "Runner.h"
@@ -28,7 +28,6 @@ namespace {
 
 constexpr int channelDescriptor = 4;                       // a partner's end of its channel
 
-NSString *driverPath;
 const char *program;
 
 std::map<std::string, Part> &parts() {
@@ -42,7 +41,6 @@ NSString *formatted(NSString *format, va_list arguments) {
 
 std::vector<std::string> commandLine(const char *mode, const char *name) {
     std::vector<std::string> arguments = {program};
-    if (driverPath) arguments.insert(arguments.end(), {"--driver", driverPath.UTF8String});
     arguments.insert(arguments.end(), {mode, name});
     return arguments;
 }
@@ -51,9 +49,8 @@ std::vector<std::string> commandLine(const char *mode, const char *name) {
 [[noreturn]] void runHere(void (^body)(void)) {
     @autoreleasepool {
         @try {
-            NSString *problem;
-            device = openMetalDevice(driverPath, &problem);
-            require(device, @"%@", problem);
+            device = systemDevice();
+            require(device, @"the system has no Metal device");
             queue = [device newCommandQueue];
             require(queue, @"the device made no command queue");
             body();
@@ -157,9 +154,7 @@ int main(int argc, char **argv) {
         for (int i = 1; i < argc; i++) {
             std::string argument = argv[i];
             const char *next = i + 1 < argc ? argv[i + 1] : nullptr;
-            if (argument == "--driver" && next) {
-                driverPath = @(argv[++i]);
-            } else if (argument == "--case" && next) {
+            if (argument == "--case" && next) {
                 for (const Case &test : cases())
                     if (!strcmp(test.name, next))
                         runHere(^{
@@ -173,7 +168,7 @@ int main(int argc, char **argv) {
                 for (const Case &test : cases()) puts(test.name);
                 return 0;
             } else if (argument[0] == '-') {
-                fprintf(stderr, "usage: %s [--driver BUNDLE] [--list | NAME...]\n", program);
+                fprintf(stderr, "usage: %s [--list | NAME...]\n", program);
                 return 2;
             } else {
                 [names addObject:@(argv[i])];

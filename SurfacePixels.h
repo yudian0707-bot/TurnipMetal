@@ -11,7 +11,11 @@
  *
  * UBWC: a byte of flags for each block of 16 x 4 pixels, then the pixels in tiles, as Mesa lays them out (fdl6_layout_image,
  * DRM_FORMAT_MOD_QCOM_COMPRESSED) and the display controller reads them (Linux dpu_formats.c). The pixels are R, G, B, A in this order,
- * whatever the surface's format says: the display reads no other (mdp_format.c, ABGR8888 and ARGB8888). */
+ * whatever the surface's format says: the display reads no other (mdp_format.c, ABGR8888 and ARGB8888).
+ *
+ * They have ten bits a colour and two of alpha, in '&BGA' too, whose room is the same (mdp_format.c, ABGR2101010). Only the compositor has
+ * compressed surfaces, and they are its opaque frames: blended in eight bits a translucent gradient falls into bands, which the display's
+ * dither, after it, cannot take back. */
 /* IOSurfaceGetCompressionTypeOfPlane, IOSurface::getCompressionTypeOfPlane, as Core Animation sets them (CA::SurfaceUtil::
  * create_htpc_plane_dict, create_agx_plane_dict, create_universal_plane_dict). WindowServer's frames are Agx where MobileGestalt knows no
  * universal compression, as here: 3392 x 2400 in rows of 13568 bytes, 4 bytes an element. */

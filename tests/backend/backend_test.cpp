@@ -1429,17 +1429,15 @@ static void tilesAreWhereTheHardwareLooks() {
 }
 
 // A picture of WIDTH x HEIGHT in the compression that the display reads too, as Texture.mm makes them: over a surface when LAYOUT places it
-// there.
+// there, else the private one that gop-shot reads.
 static VkImage compressedImage(uint32_t width, uint32_t height, const VkSubresourceLayout *layout) {
     const VkImageDrmFormatModifierExplicitCreateInfoEXT placed = {
         .sType = VK_STRUCTURE_TYPE_IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT, .drmFormatModifier = 5ull << 56 | 1,
         .drmFormatModifierPlaneCount = 1, .pPlaneLayouts = layout};
-    const VkFormat twins[] = {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB};
-    const VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .pNext = layout ? &placed : nullptr,
-                                              .viewFormatCount = 2, .pViewFormats = twins};
     const VkImageCreateInfo info = {
-        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &list, .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
-        .imageType = VK_IMAGE_TYPE_2D, .format = twins[0], .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1,
+        .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = layout ? &placed : nullptr,
+        .imageType = VK_IMAGE_TYPE_2D, .format = layout ? VK_FORMAT_A2B10G10R10_UNORM_PACK32 : VK_FORMAT_A2R10G10B10_UNORM_PACK32,
+        .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1,
         .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = layout ? VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT : VK_IMAGE_TILING_OPTIMAL,
         .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
                  VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT};
@@ -1472,36 +1470,34 @@ static void aCompressedSurfaceIsDrawnAsTheDisplayReadsIt(Queue *queue) {
     CHECK(vkBindImageMemory(device->handle, target.image, surface.memory, 0) == VK_SUCCESS);
 
     VkPipeline pipeline = graphics("fragment0");
-    for (const VkFormat format : {VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_B8G8R8A8_SRGB}) {
-        const VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = target.image,
-                                            .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = format,
-                                            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
-        CHECK(vkCreateImageView(device->handle, &view, nullptr, &target.view) == VK_SUCCESS);
-        VkCommandBuffer buffer = commands();
-        beginPass(buffer, target, {{0, 0}, {width, height}});
-        draw(buffer, pipeline, {width, height});
-        vkCmdEndRendering(buffer);
-        CHECK(run(queue, buffer));
-        bool drawn = false;
-        Streams streams([&](const Packet &packet) {
-            if (packet.opcode != CP_DRAW_INDX_OFFSET && packet.opcode != CP_DRAW_AUTO) return;
-            const auto word = [&](uint32_t reg) { return uint64_t(packet.registers.count(reg) ? packet.registers.at(reg) : 0); };
-            const auto address = [&](uint32_t reg) { return word(reg) | word(reg + 1) << 32; };
-            const uint32_t info = word(REG_A6XX_RB_MRT(0) + 2), pitches = word(REG_A6XX_RB_COLOR_FLAG_BUFFER_PITCH(0));
-            CHECK((info & A7XX_RB_MRT_BUF_INFO_COLOR_FORMAT__MASK) >> A7XX_RB_MRT_BUF_INFO_COLOR_FORMAT__SHIFT == FMT6_8_8_8_8_UNORM);
-            CHECK((info & A7XX_RB_MRT_BUF_INFO_COLOR_SWAP__MASK) >> A7XX_RB_MRT_BUF_INFO_COLOR_SWAP__SHIFT == WZYX);     // R, G, B, A
-            CHECK((info & (A7XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN | A7XX_RB_MRT_BUF_INFO_MUTABLEEN)) == A7XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN);
-            CHECK(address(REG_A6XX_RB_MRT_BASE(0)) == surface.address + pixels.offset);
-            CHECK(address(REG_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(0)) == surface.address + pixels.offset - pixels.flagsBytes);
-            CHECK(word(REG_A6XX_RB_MRT_PITCH(0)) << 6 == pixels.bytesPerRow);
-            CHECK((pitches & A6XX_RB_COLOR_FLAG_BUFFER_PITCH_PITCH__MASK) << 6 == pixels.flagsBytesPerRow);
-            drawn = true;
-        });
-        streams.run(fake::jobs.back());
-        CHECK(drawn);
-        recycle(device, buffer);
-        vkDestroyImageView(device->handle, target.view, nullptr);
-    }
+    const VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = target.image,
+                                        .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_A2B10G10R10_UNORM_PACK32,
+                                        .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    CHECK(vkCreateImageView(device->handle, &view, nullptr, &target.view) == VK_SUCCESS);
+    VkCommandBuffer buffer = commands();
+    beginPass(buffer, target, {{0, 0}, {width, height}});
+    draw(buffer, pipeline, {width, height});
+    vkCmdEndRendering(buffer);
+    CHECK(run(queue, buffer));
+    bool drawn = false;
+    Streams streams([&](const Packet &packet) {
+        if (packet.opcode != CP_DRAW_INDX_OFFSET && packet.opcode != CP_DRAW_AUTO) return;
+        const auto word = [&](uint32_t reg) { return uint64_t(packet.registers.count(reg) ? packet.registers.at(reg) : 0); };
+        const auto address = [&](uint32_t reg) { return word(reg) | word(reg + 1) << 32; };
+        const uint32_t info = word(REG_A6XX_RB_MRT(0) + 2), pitches = word(REG_A6XX_RB_COLOR_FLAG_BUFFER_PITCH(0));
+        CHECK((info & A7XX_RB_MRT_BUF_INFO_COLOR_FORMAT__MASK) >> A7XX_RB_MRT_BUF_INFO_COLOR_FORMAT__SHIFT == FMT6_10_10_10_2_UNORM_DEST);
+        CHECK((info & A7XX_RB_MRT_BUF_INFO_COLOR_SWAP__MASK) >> A7XX_RB_MRT_BUF_INFO_COLOR_SWAP__SHIFT == WZYX);     // R, G, B, A
+        CHECK((info & (A7XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN | A7XX_RB_MRT_BUF_INFO_MUTABLEEN)) == A7XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN);
+        CHECK(address(REG_A6XX_RB_MRT_BASE(0)) == surface.address + pixels.offset);
+        CHECK(address(REG_A6XX_RB_COLOR_FLAG_BUFFER_ADDR(0)) == surface.address + pixels.offset - pixels.flagsBytes);
+        CHECK(word(REG_A6XX_RB_MRT_PITCH(0)) << 6 == pixels.bytesPerRow);
+        CHECK((pitches & A6XX_RB_COLOR_FLAG_BUFFER_PITCH_PITCH__MASK) << 6 == pixels.flagsBytesPerRow);
+        drawn = true;
+    });
+    streams.run(fake::jobs.back());
+    CHECK(drawn);
+    recycle(device, buffer);
+    vkDestroyImageView(device->handle, target.view, nullptr);
     vkDestroyPipeline(device->handle, pipeline, nullptr);
     vkDestroyImage(device->handle, target.image, nullptr);
     free(device, surface);

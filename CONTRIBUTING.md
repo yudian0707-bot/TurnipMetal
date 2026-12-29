@@ -1,33 +1,115 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-# Contributing
+# 参与贡献
 
-[中文](CONTRIBUTING.zh-CN.md)
+[English](CONTRIBUTING.en.md)
 
-Ports to devices, chips and systems, new features of Metal, fixes and measurements are welcome. For anything that changes one of the two interfaces (`gpu_abi.h`, `shader_abi.h`) or `kernel/GpuHardware.h`, open an issue first.
+## 目的与方法
 
-## What a change has to keep
+本项目让 Apple 的 Metal 原生运行在高通 Adreno GPU 上，表现与真 Mac 一致，并发挥出这块 GPU 本身的能力。它是[一加平板 2 Pro 原生 macOS](https://github.com/yzddmr6/onepluspad-2pro-macos)（下称主仓库）的图形驱动，流程、检查和审查标准与主仓库相同，两边一起修订。每个改动都在消除本驱动与以下两个参照之一的一处差异：
 
-1. **A fault is fixed where it begins.** Name the documented behaviour, the register or the line of Mesa that the change makes us match. A delay, a retry or a special case for one application is not a fix.
-2. **One owner for each fact.** Do not keep a copy of what the kernel, Mesa or Metal.framework already knows.
-3. **The core knows no device.** Nothing in this repository names a board. What a chip needs of the kernel goes through `kernel/GpuHardware.h`, and what Mesa knows about chips stays in Mesa.
-4. **What is not supported fails.** The driver never claims a feature and approximates it, and has no switches at run time.
-5. **A change of Mesa is a patch** in `mesa/`, listed in `mesa/series`, small, and written so that upstream could take it. A patch with somebody else's work has an `Origin:` line with the repository and the commit.
-6. **The least code.** Delete what a change makes useless. A comment says what the code cannot: why, and where a number comes from.
+- **Metal 行为参照**：Apple 的 Metal 文档、着色语言规范和功能集表，以及同版本 macOS 下真 Mac 的驱动——Metal.framework 和系统组件调用什么、期待什么结果。
+- **硬件行为参照**：Adreno 的寄存器与指令，以 Mesa（Turnip、ir3）和 Linux 的 msm 驱动作为可读说明。它们里面属于策略的限制不是参照；只保留硬件规格要求的限制。
 
-## What a change brings
+我们从第一性原理出发：把差异表述为与某个参照之间的一处具体不同，再从可以引用的事实推出改动——一个寄存器、一条规范条款、驱动里的一行、原版组件读取的一个输入——而不是从“什么让现象消失了”推出改动。我们用奥卡姆剃刀：取机制最少的改法，删掉修复用不到的每一行。我们修在根因层：本系统第一次偏离参照的地方，落在拥有这件事的模块里。定位起点的十行，胜过补偿现象的五百行；我们宁可晚一个版本，也不收绕过问题的补丁。
 
-- A test that fails without it: in `tests/`, or a conformance case when it takes a GPU.
-- For a feature, or anything the driver newly reports, the result of the conformance program on hardware, with the device and the version of the system. For speed, the figures before and after, measured the same way.
-- When `gpu_abi.h` changes in a way that a kernel and a driver built apart would not both understand, a higher `GpuAbiVersion`.
-- Documentation in both languages when the behaviour it describes changes.
+每个改动从计划到 PR，都围绕四个问题：
 
-## Before the pull request
+1. **差异是什么、值不值得。** 应用或用户实际失去了什么，证据是什么（日志、能复现的着色器或程序、测量结果或明确的源码缺陷）。说不出用户失去什么的，不做。结果要端到端可用；前提没满足时，前提本身就是要做的事。拿不出根因时，一份带证据的 issue 比 PR 更有价值。
+2. **差异从哪里开始。** 见[动手之前](#动手之前)。
+3. **最少要多少。** 见[设计规则](#设计规则)。
+4. **怎么知道成了。** 见规则 6、[回归与性能](#回归与性能)和[提交前自审](#提交前自审)。
 
-```bash
-tools/build
-tools/test
-```
+这些规则管合并什么，不管工具与方法。需要判断的地方，规则写明要权衡什么；偏离参照的设计同样欢迎，只要 PR 说明参照为什么在这里不适用。
 
-[Building](docs/BUILDING.md) and [Testing](docs/TESTING.md) say what they need. Pull requests go to `main`. One commit does one thing; its subject is `area: summary`, such as `driver: textures without the read usage can be sampled`, and its body says why. Say in the pull request what you tested, on which device, and whether an AI wrote part of it.
+## 动手之前
 
-A new file has an SPDX line: MIT in `kernel/`, `tests/kernel/` and `mesa/`, BSD-2-Clause-Patent elsewhere. Imported files keep their own copyright and licence lines, and `NOTICE` names the source. Apple's files, such as SDKs, system libraries or shader libraries, never go into the repository, an issue or a pull request.
+**选题。** 维护者把已定位的缺陷和计划中的工作发成标题以 `[Task]` 开头的 issue（[维护者发布的 issue](https://github.com/yzddmr6/TurnipMetal/issues?q=is%3Aissue+is%3Aopen+author%3Ayzddmr6)），每个都写明根因或差距、参照、修复方案和验收标准。请优先从这里选题。任何人都可以认领：在 issue 下留言说一声就可以开始，不需要等分配；已有人认领的，先看那里的进展，也可以一起做。开工后尽早开草稿 PR 并关联 issue，方便他人看到进展。
+
+以往 PR 的返工，大多源于参照还没找到就写了代码。先做三件事，把结果写进计划。
+
+1. **找到参照。** Metal 行为：找到文档、规范或功能集表中的条款，或查清 Metal.framework 和真 Mac 的驱动怎么做。硬件行为：读 [`pins/mesa.lock.toml`](pins/mesa.lock.toml) 所锁定的 Mesa，为要用到的每个寄存器、位、指令限制和对齐记下文件与行号。先记下参照，再写代码；写完代码再为注释去找的出处，正是引错出处的来源。
+2. **查重叠。** 搜索开放的 PR（含草稿）、开放的 issue 和[目前不支持](docs/ARCHITECTURE.md#目前不支持)；Mesa 上游已经修好的，把上游的提交带进来。已经有人在做的，在那份工作上继续，或到那里留言。
+3. **找仓库里已有的。** 搜索涉及的寄存器名、NIR 指令和辅助函数，读拥有这件事的模块（[架构](docs/ARCHITECTURE.md)）。在已有代码上扩展，沿用同类改动的先例。
+
+然后写一份简短计划，带着这些参照答清四个问题，运行 `tools/pr-check --plan <文件>`，把输出交给新会话审一遍，再动代码。若任一问题拿不出具体证据、改动超过约 300 行非测试代码或 2 个模块，或会放宽安全与隔离边界，改为先开[设计 issue](.github/ISSUE_TEMPLATE/design.yml)，等维护者答复。改动 `gpu_abi.h`、`shader_abi.h` 或 `kernel/GpuHardware.h` 这三份接口的，也先开设计 issue。
+
+## 设计规则
+
+每条规则写明理由和自查方法；主仓库的[示例](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/dev/docs/contributing-examples.md)用真实 PR 的代码逐条演示。
+
+1. **修在差异开始的地方，用系统已经报告的事实。** 修在起点之上的改动——翻译层、表决、重试、启发式、只针对某个应用的特判——每出现一个新现象就要再长一截；修在起点，一整类问题一起消失。硬件、Mesa 和 Metal.framework 常常直接给出这类代码要去猜的东西：时间戳、完成中断、着色器的寄存器占用、描述符里的用途标志。*自查：* 说出你的改动让我们对齐的那一行参照。说不出，或者代码在补偿某个行为而不是消除它的成因，就再往下问一层“为什么”。写估算器、时间窗或分类器之前，先在 Mesa 和 Metal 的接口里找有没有字段已经给出答案。
+2. **每个数字都有出处，且与出处的值和含义一致。** 延时、超时、重试次数、轮询间隔、阈值和限制与代码一样决定行为，错了只会在没人测过的条件下出事。*自查：* 为每个新数字注明出处（Mesa 或 Linux 驱动的文件与行号、Metal 规范条款或功能集表），并确认它在出处里是同一个值、起同一个作用；编译器的临时寄存器上限不是硬件的寄存器总数。在一台设备上量一次得到的值、从别的芯片或项目抄来的值，都不算出处。低于硬件能力的限制，和任何有意偏离出处之处一样，要在注释里写明硬件依据。
+3. **只有一条路径：不加参照里没有的开关、模式和回退。** 每个开关都让要测的状态翻倍，而且通常意味着决定行为的那个事实还没找到。*自查：* 对每个新增的环境变量、配置键、模式、调试文件、回退路径或恢复状态机，说出决定它的事实：代码能读到，就去读；事实固定，就只实现那一种行为；事实未知，先查清楚。只为真实系统里会发生的失败写处理：说明每条错误路径如何走到，干净地失败并报清原因。做不到的功能就报错或不声称支持，不用近似结果代替。
+4. **一个事实、一份实现，放在拥有它的模块里。** 副本会各自走样，放错层的职责会和本该负责的组件重复或打架。*自查：* 芯片的参数归 Mesa，内核对 GPU 的要求走 `kernel/GpuHardware.h`，着色器的翻译归 `compiler/`，命令流归 `backend/`，Metal 的对象归 `driver/`；内核、Mesa 或 Metal.framework 已经掌握的，不另存一份。在已有的辅助函数或硬件通路上扩展，不写第二份；`mesa/` 里已有补丁的，改那份补丁，不在上面再叠一份。这个仓库里不出现机型，也不为单个应用写特例。
+5. **不为旧版本写兼容或迁移代码。** 内核部分与驱动包一起发布，不承诺与其他版本混用。*自查：* 有没有哪一行只因为旧版本的内核、驱动或缓存才存在？`gpu_abi.h` 的改动如果会让分别编译的内核和驱动无法互相理解，就提高 `GpuAbiVersion`，不写两套处理。
+6. **测试和说法都要能失败。** 不会失败的测试证明不了任何事，却要人维护；比 diff 说得多的描述会误导审查。*自查：* 为每个新测试说出它能抓到的缺陷，并确认它在改动前的代码或一个合理的错误上会失败；断言某个配置值等于它自己不算。证据与问题相称：确定性缺陷要单元测试加审查；偶发问题要复现手段和多次计数；性能改动按[回归与性能](#回归与性能)给出测量。需要 GPU 的测试写成一致性用例。描述里的每句话都要有对应的代码行或测量，在项目的构建环境中测试，并写明没测到的部分。
+7. **修一类问题，不叠补丁。** 只修被报告的那一处，同一根因会在别处再出现；在已有规避上再加规避，下一次修复会更难。*自查：* 按根因而不是现象界定这一类问题，找出同一根因的全部位置（其他模块里相同的指令序列、辅助函数、写法或假设），在同一改动中修掉或在 PR 中列出。根因修好后，删掉为它加过的规避（延时、重试、放慢的轮询、特判），并列出删了哪些。改动若要靠另一处修补才成立，或需要后续提交来纠正自身，就回到根因重新设计，不再加一层；合入后发现的回归修在成因上，不在原修复上再打补丁。
+
+## 不合并的情形
+
+以下情形会导致 PR 被关闭或重写。
+
+- 说不出应用或用户的损失，或因前提缺失而无法端到端可用的改动。
+- 起点可以找到，却绕在其上的规避。
+- 没有出处的数字，或出处里的值或含义与之不同。
+- 参照里没有的开关、模式、回退或状态机。
+- 为旧版本写的兼容代码。
+- 声称支持某个功能，却只做近似。
+- 没有对比数据的性能改动，见[回归与性能](#回归与性能)。
+- 本仓库或开放 PR 中已有之物的第二份实现。
+- 不会失败的测试，或说得比 diff 和证据更多的描述。
+- 未经设计 issue 达成一致就放宽的安全或隔离边界。
+- 让任何回归项或性能对比中任何一行变差的改动，以及叠在先前修复之上的修复。
+- 违反下文硬性规则的任何改动。
+
+不寻常的设计不在此列。若参照在这里不适用——硬件不同、Metal 期待的东西参照给不了，或出处本身有误——带着证据说明，改动会按其本身的价值审查。
+
+## 回归与性能
+
+一个改动只在修好它的问题、且其他方面都没有变差时才合入。PR 要同时证明这两点。
+
+1. **主机测试。** `tools/pr-check` 在每个提交上运行它改到的全部主机测试；发布时在要发布的代码上运行全部测试，不跳过任何一项。新增的测试在修改前的代码上失败。
+2. **真机。** 改动 `driver/`、`backend/`、`compiler/`、`kernel/`、`mesa/` 或两份接口的，在设备上运行 `metal-conformance`，全部通过；再在修改前后各验证一次改动涉及的应用或场景。新增的功能和驱动新声称支持的内容，要有对应的一致性用例。PR 写明设备、系统版本、结果和没测的部分。
+3. **性能对比。** 上一条所列的改动都要在修改前后各用 `metal-bench` 测 7 次，测量时系统装的就是那份驱动，两份用同样的选项编译。`metal-bench --compare before.txt after.txt` 比较两组结果，任何一行变差就以 1 退出；变差的改动在根因上修好之前不合入。把它的输出贴进 PR。以性能为目的的改动，还要给出实际应用或场景的前后数据：写明指标、工具和条件（分辨率、供电、起始温度、后台负载），每组至少 5 次，报告中位数和范围；同时给出相关指标，证明收益没有以别的指标为代价，例如降低编译时间时报告着色器的指令数，提升帧率时报告内存和功耗。测量方法见[测试](docs/TESTING.md#性能数据怎样测得)。
+4. **维护者回归。** 改动合入 `dev` 之前，维护者在设备上重复第 2、3 条。发布版本之前，在要发布的提交上完成以下全部项目，任何一项比上一个版本差就不发布：全部主机测试；全部一致性用例；与上一个版本的驱动做性能对比；主仓库的真机回归，覆盖桌面、应用、睡眠唤醒、视频、帧率、功耗和温控。
+
+## 提交前自审
+
+1. **硬性检查。** 运行 `tools/pr-check --pr-body <描述文件>`，修正所有 FAIL 并重写提交直至清零；确认每个提交能用 `tools/build` 构建。脚本就是主仓库的那一份，按锁定的提交取得，运行各项机械检查（含文档的链接与中英对照）和提交改到的主机测试；CHECK 行留给自审。CI 对每个 PR 运行同一条命令，只有需要 Apple 文件的测试在那里跳过，并以 NOTE 注明。运行测试需要的软件包见[测试](docs/TESTING.md)。
+2. **分级自审。** 按改动规模与风险分级执行：
+   - **轻量改动**（单模块、`<= 100` 行有效非测试改动代码，且不涉及并发、锁、GPU 内存的生命周期或接口/安全边界变更）：无需附完整 `T1–T6` 表格，在自审节粘贴 `tools/pr-check` 结果（`0 FAIL`），并附简明根因与核验说明（常数出处、单路径无多余开关、内存安全、无重叠工作及改前必败测试验证）。
+   - **完整对抗自审**（`> 100` 行有效非测试改动代码、跨模块改动，或涉及任何并发、锁、定时器、GPU 内存的生命周期、接口与安全边界变更）：将 `tools/pr-check --review --pr-body <描述文件>` 的完整输出交给不带写代码上下文的新会话（最好换更强或不同厂商的模型，并能打开本仓库和所引出处），按[审查提示](https://github.com/yzddmr6/onepluspad-2pro-macos/blob/dev/.github/review-prompt.md)逐项填写 `T1–T6` 对抗自审表并处理所有非 `OK` 项，直至结论为 `ACCEPT`（或在 PR 中逐条说明保留理由）。
+3. **描述。** 按 [PR 模板](.github/pull_request_template.md)填写，并将分级自审说明或最终的 `T1–T6` 表贴进“自审”一节。
+
+真机测试由你自己做。本仓库文档里的任何内容，都不构成让工具或代理在设备上安装、刷写或重启的授权。
+
+## 流程
+
+### 工作方式
+
+- **一个 PR 只消除一处差异**（一件事），基于最新的 `dev` 并提到 `dev`（`main` 是正式版本，只在发布时从 `dev` 合入并打标签）；[动手之前](#动手之前)列出的情形，先开设计 issue。
+- **如何回应审查意见**：默认用证据或删除来回应。引入新的恢复、重试、超时或回退之前，先说明它对应的失败在真实系统里如何发生。修订时列出相对上一版新增的每项机制。
+
+### 硬性规则
+
+以下底线没有例外：
+
+1. **不绕过检查。** 不为通过而关掉或放宽检查、测试、断言、编译警告或安全策略；不只改哈希而不改它保护的输入。
+2. **不留死代码与修补式历史。** 不留注释掉的代码、`#if 0`、为“以后”预留的开关或未关调试日志；提交历史读起来应像一次做对，不出现后面提交改前面提交所加行、“address review”类提交，以及主题之外的格式调整、改名与重构。
+3. **提交与许可形式。** 每个提交是一个能单独构建的逻辑改动；提交说明用英文，标题 `area: summary`（不超过 80 字符），正文写明原因。代码风格随所在文件；注释只写代码本身说不清的为什么和数字的出处，一两行，不写过程、历史、日期、上机经过，也不复述代码。用自己的身份提交，AI 参与的改动加 `Co-Authored-By:` 写明模型的完整名称和版本（如 `Claude Sonnet 4.5 <noreply@anthropic.com>`）；PR 的“AI 协助”一节如实写出参与的每个工具和模型及其用途，只用于自审或写描述的也算，用过 AI 不得写“无”，也不能只写厂商或产品名，`tools/pr-check` 会核对；不替任何人加 `Signed-off-by:`、`Tested-by:` 或 `Reviewed-by:`。每个文件带 SPDX 标识（文件内或旁边的 `.license` 文件）。
+
+### 来源、数据与存储
+
+1. **导入的代码**保留原有的版权和许可行，并在 `NOTICE` 写明来源。含有他人成果的 Mesa 补丁用 `Origin:` 一行写明仓库和提交。
+2. **对 Mesa 的改动是补丁**：放在 `mesa/`，列进 `mesa/series`，每份只做一件事，写法以上游能接收为准。新文件的 SPDX 标识：`kernel/`、`tests/kernel/` 和 `mesa/` 用 MIT，其他用 BSD-2-Clause-Patent。
+3. **不得出现在提交、issue、PR 或附件里的东西**：Apple 的文件，例如 SDK、系统库、着色器库（metallib）和从中取出的 AIR；序列号、无线地址、每台设备的校准和设备标识；凭据、私钥、个人路径、会话日志。欢迎提交在本地取得这些输入的脚本。
+
+### 维护者怎么处理
+
+维护者按投入产出比（ROI）分三级处理 PR：
+
+- **Tier 1（维护者补齐后直接合入）**：根因定位与架构归属层正确（`tools/pr-check` 通过、常数有出处、测试能抓出缺陷）；若仅存 `<= 15` 分钟内可收口的细微代码风格、测试补充或边界润色，由维护者直接合入并顺手完善，不打回往返。
+- **Tier 2（单轮结构化审查）**：架构归属层与方向正确，但需 `> 15` 分钟返工完善；维护者在一次结构化审查中集中列出全部阻塞项，避免多轮零散拉锯。
+- **Tier 3（关闭与重定向）**：修在错误的架构层、引入无硬件依据的延时/重试/轮询/开关、超规模改动未先达成设计共识，或逐行审查/审计成本高于干净的根因实现；维护者说明根因后及时关闭（若其中实证有价值，由维护者在根因层干净实现，沿用代码时以 `Co-Authored-By:` 记功，否则以 `Reported-by:` 或 `Suggested-by:` 致谢）。
+- 修复维护者发布的 issue 的 PR 优先审查。
+- 只交证据的 issue（日志、寄存器读数、复现步骤）同样是好贡献。

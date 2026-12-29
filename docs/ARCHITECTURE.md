@@ -1,301 +1,301 @@
 <!-- SPDX-License-Identifier: BSD-2-Clause-Patent -->
-# TurnipMetal: design and implementation
+# TurnipMetal：设计与实现
 
-[中文](ARCHITECTURE.zh-CN.md)
+[English](ARCHITECTURE.en.md)
 
-Everything macOS draws, and everything it computes on the GPU, goes through Metal. The tablet's GPU is a Qualcomm Adreno 830, for which Apple has no driver, so this project supplies that layer. Since 0.15.0 it is TurnipMetal, named after what it does: it implements Metal on Mesa's Turnip. Shaders are compiled from Metal's intermediate code straight to Adreno machine code, and the driver records draws and computations by calling Mesa's Turnip directly. The translation layer that used to sit in between is gone. Since 0.17.0 the same code also provides Metal 4, and PyTorch, MLX and llama.cpp run on the GPU.
+macOS 的画面和 GPU 计算都经过 Metal。平板的 GPU 是高通 Adreno 830，Apple 没有它的驱动，所以这一层由本项目提供。0.15.0 起它叫 TurnipMetal，名字取自做法：在 Mesa 的 Turnip 上实现 Metal。着色器从 Metal 的中间码直接编成 Adreno 机器码，绘制和计算由驱动直接调用 Mesa 的 Turnip 录制，原来夹在中间的转译层没有了。0.17.0 起，同一套代码也提供 Metal 4，GPU 计算能运行 PyTorch、MLX 和 llama.cpp。
 
-This page explains why it is designed as it is, how it works, how it differs from the other approaches in the community, and what we measured. For how it is built and tested, see [Building](BUILDING.md) and [Testing](TESTING.md); for other devices, [Porting](PORTING.md). Version numbers on this page are those of [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos), where TurnipMetal began and which has the hardware driver of the Adreno 830.
+本页说明它为什么这样设计、怎样工作、和社区里其他做法有什么不同，以及实测结果。构建和测试见[构建](BUILDING.md)与[测试](TESTING.md)，用到其他设备见[移植](PORTING.md)。本页的版本号是 [onepluspad-2pro-macos](https://github.com/yzddmr6/onepluspad-2pro-macos) 的：TurnipMetal 从那里开始，Adreno 830 的硬件驱动也在那里。
 
-## Results
+## 结果
 
-### 0.15.0: the rewrite
+### 0.15.0：重写
 
-The same tablet (OPD2413, macOS 27.3), the same scripts, default settings, each desktop scene twice:
+同一台平板（OPD2413，macOS 27.3），同一套脚本，默认设置，桌面场景各测两遍：
 
-| Measure | 0.14.1 | 0.15.0 | Change |
+| 指标 | 0.14.1 | 0.15.0 | 变化 |
 | --- | ---: | ---: | --- |
-| Scrolling a web page | 84 frames/s | 115 frames/s | +37% |
-| Scrolling, GPU cycles per frame | 8.2 M | 4.5 M | −45% |
-| Dragging a window, GPU cycles per frame | 3.5 M | 2.4 M | −31% |
-| 1080p60 video, GPU cycles per frame | 5.8 M | 4.5 M | −22% |
-| MotionMark 1.3.1 (Safari) | 1,015 | 3,471 | 3.4× |
-| Recording one compute dispatch | 12.3 µs | 1.6 µs | −87% |
-| Submitting a job and waiting for it | 204 µs | 24 µs | −88% |
-| An application's first use of the GPU | about 480 ms | 20 ms | −96% |
-| Graphics code in user space | 53,864 lines | 12,451 lines | −77% |
-| Changes to Mesa's Turnip | 55 patches, 6,688 lines | 19 patches, 1,654 lines | −75% |
+| 网页滚动 | 84 帧/秒 | 115 帧/秒 | +37% |
+| 网页滚动，GPU 每帧周期 | 8.2 M | 4.5 M | −45% |
+| 拖动窗口，GPU 每帧周期 | 3.5 M | 2.4 M | −31% |
+| 1080p60 视频，GPU 每帧周期 | 5.8 M | 4.5 M | −22% |
+| MotionMark 1.3.1（Safari） | 1,015 | 3,471 | 3.4× |
+| 录制一次计算派发 | 12.3 µs | 1.6 µs | −87% |
+| 提交一个任务并等它做完 | 204 µs | 24 µs | −88% |
+| 应用第一次打开 GPU | 约 480 ms | 20 ms | −96% |
+| 用户态图形代码 | 53,864 行 | 12,451 行 | −77% |
+| 对 Mesa Turnip 的改动 | 55 个补丁，6,688 行 | 19 个补丁，1,654 行 | −75% |
 
-Lines include blank lines and comments. The 0.14.1 column includes metal2vulkan, the translator it depended on; neither column includes Mesa or LLVM.
+代码行数含空行和注释。0.14.1 一栏包括它依赖的转译器 metal2vulkan；两栏都不含 Mesa 和 LLVM。
 
-### 0.17.0: compute and Metal 4
+### 0.17.0：计算与 Metal 4
 
-The same tablet, macOS 27.3.1:
+同一台平板，macOS 27.3.1：
 
-| Measure | 0.16.0 | 0.17.0 | Change |
+| 指标 | 0.16.0 | 0.17.0 | 变化 |
 | --- | ---: | ---: | --- |
-| Qwen3 0.6B in 4 bits with MLX | its shaders do not compile | 75 tokens/s | |
-| 2048×2048 matrix product in single precision with MLX | its shaders do not compile | 286 GFLOPS | |
-| How long a job of 0.16 ms waits while another program computes without a break (median) | 2.0 s | 4.4 ms | −99.8% |
-| Functions of the system's shaders that compile (27,578 in all) | 24,749 | 26,522 | +1,773 |
+| MLX 运行 Qwen3 0.6B（4 位量化） | 着色器编译不过 | 75 词/秒 | |
+| MLX 单精度矩阵乘法，2048×2048 | 着色器编译不过 | 286 GFLOPS | |
+| 另一个程序连续做大计算时，0.16 ms 的小任务等多久（中位数） | 2.0 s | 4.4 ms | −99.8% |
+| 系统着色器里能编译的函数（共 27,578 个） | 24,749 个 | 26,522 个 | +1,773 |
 
-### 1.0.0: ray tracing, mesh shaders and a more complete Metal
+### 1.0.0：光线追踪、网格着色器与更完整的 Metal
 
-| Measure | 0.17.0 | 1.0.0 | Change |
+| 指标 | 0.17.0 | 1.0.0 | 变化 |
 | --- | ---: | ---: | --- |
-| Functions of the system's shaders that compile | 96.2% | 99.87% | |
-| Creating 64 pipelines not seen before at the same time | 107.7 ms | 28.1 ms | −74% |
-| Building the ray tracing structure for 524,288 triangles | not supported | 24.6 ms | |
-| Drawing 10,000 meshlets | not supported | 1.70 ms | |
-| MotionMark 1.3.1 (Safari) | 3,471 | 3,971 | +14% |
-| Submitting a job and waiting for it | 24 µs | 32 µs | +8 µs |
+| 系统着色器里能编译的函数 | 96.2% | 99.87% | |
+| 同时创建 64 个没见过的管线 | 107.7 ms | 28.1 ms | −74% |
+| 为 524,288 个三角形建立光线追踪的加速结构 | 不支持 | 24.6 ms | |
+| 绘制 10,000 个小网格 | 不支持 | 1.70 ms | |
+| MotionMark 1.3.1（Safari） | 3,471 | 3,971 | +14% |
+| 提交一个任务并等它做完 | 24 µs | 32 µs | +8 µs |
 
-99.87% is 26,956 of 26,990 functions, without the 591 of the debugging tools for Apple's own GPUs. MotionMark was run with the same script for every version; opened at browserbench.org, 1.0.0 scores about 4,500.
+99.87% 是 26,990 个函数中的 26,956 个，不含 Apple 芯片的 GPU 调试工具自带的 591 个。MotionMark 各版用同一套脚本测；直接打开 browserbench.org 测，1.0.0 约 4,500 分。
 
-## How it came about
+## 来龙去脉
 
-From 0.6 to 0.14, graphics were translated:
+0.6 到 0.14 的图形是转译出来的：
 
 ```text
-application → Metal front end (Objective-C++) → Rust bridge → metal2vulkan → Vulkan → Turnip → GPU
+应用 → Metal 前端（Objective-C++）→ Rust 桥 → metal2vulkan → Vulkan → Turnip → GPU
 ```
 
-That route brought up the desktop first, and at the time it was the quickest one that worked. But as we kept repairing it, the same kinds of problem came back:
+这条路让桌面最早亮了起来，也是当时最快能走通的做法。但继续修下去，同几类问题反复出现：
 
-- **Too many layers.** One draw call passed four of them. While recording 256 draws, an application spent 26–28% of its CPU time in metal2vulkan, and only about 4% in Turnip itself ([#474](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/474)).
-- **Several records of the same fact.** Whether a piece of memory was still in use was recorded separately by the front end, the bridge, the runtime and the kernel. When they disagreed, the mild outcome was an old picture on screen (occasional garbling); the severe ones were memory that only grew, or a window server that crashed and put the user back at the login window.
-- **Rewriting what the system already has.** Metal.framework has the command buffer's state machine, function libraries, reflection and a shader cache. The translation layer had its own of each, and applications waited for graphics to initialize at every launch.
-- **Gaps that said nothing.** Methods without an implementation returned empty values while queries still answered "supported": something was missing on screen and the log had no trace of it.
+- **层太多。** 一次绘制要过四层。录制 256 次绘制时，应用进程的 CPU 有 26–28% 花在 metal2vulkan，Turnip 自己只占约 4%（[#474](https://github.com/yzddmr6/onepluspad-2pro-macos/issues/474)）。
+- **同一件事有好几份记录。** 一块内存还在不在用，前端、桥、运行时和内核各记一份。对不上，轻则画出旧内容（偶发花屏），重则内存只增不减，或窗口服务器崩溃后回到登录界面。
+- **重写了系统已有的部分。** 命令缓冲的状态机、函数库、反射和着色器缓存，Metal.framework 本来就有，转译层又各写了一套，应用因此每次启动都要等图形初始化。
+- **缺口不报错。** 没有实现的方法返回空值，查询仍答“支持”，画面少了东西，日志里却没有线索。
 
-None of these is a fault in one function; they come from the structure. So instead of adding more patches, 0.15.0 first measured where the limits were, one by one, and then rewrote the driver with a new structure.
+这些不是哪一个函数的缺陷，而是结构带来的。0.15.0 没有继续加补丁，而是先逐条测清楚瓶颈，再按新的结构重写。
 
-## Design principles
+## 设计原则
 
-1. **One owner for each fact.** Only the kernel decides when memory can be reclaimed; only one header defines the state that affects machine code; there is one table of what the device supports.
-2. **Do not write what the system or upstream has.** State machines, reflection and caching belong to Metal.framework, shader parsing to LLVM, and the details of Adreno hardware to Mesa. This project writes only the layer missing between them.
-3. **Refuse what cannot be done.** A query for an unsupported feature answers no; if the feature is reached all the same, that command buffer ends with an error naming the method. There is no silent downgrade and no empty implementation.
-4. **One path.** No runtime switches in user space, and no branches by model or application name. The one exception is the compositor, WindowServer: its picture goes straight to the display controller, so it uses compressed frames and no extended-range formats, and every other process the reverse. A given symptom can only come from one piece of code.
-5. **Data first, then the decision.** What each trade-off rests on is given below where it applies.
+1. **每个事实只由一处掌管。** 内存能不能收回只由内核判断；影响机器码的状态只由一个头文件定义；设备支持什么只有一张表。
+2. **能用系统和上游的，就不自己写。** 状态机、反射、缓存归 Metal.framework，着色器解析归 LLVM，Adreno 的硬件细节归 Mesa。本项目只写它们之间缺的那一层。
+3. **做不到就明确拒绝。** 不支持的功能，查询答不支持；真的走到了，那个命令缓冲以错误结束，写明是哪个方法。不悄悄降级，也不留空实现。
+4. **只有一条路径。** 用户态没有运行时开关，没有按机型或应用名走的分支。唯一的例外是合成器 WindowServer：它的画面直接交给显示控制器，所以用压缩的帧、不用扩展范围格式，其他进程相反。同一个现象只可能来自同一份代码。
+5. **先有数据，再做决定。** 每个取舍的依据写在下文对应的位置。
 
-## Structure
+## 结构
 
 ```mermaid
 flowchart TB
-    subgraph app["Application process / WindowServer"]
-        framework["Metal.framework (system)<br/>state machines, libraries, reflection, shader cache"]
-        driver["Driver<br/>Metal's rules: resources, encoders, barriers"]
-        backend["Back end<br/>Adreno's rules: Mesa's Turnip as a library"]
+    subgraph app["应用进程 / WindowServer"]
+        framework["Metal.framework（系统）<br/>状态机、函数库、反射、着色器缓存"]
+        driver["驱动<br/>Metal 的规则：资源、编码器、屏障"]
+        backend["后端<br/>Adreno 的规则：Mesa Turnip 作为库"]
         framework --> driver
         driver -- "adreno.h" --> backend
     end
-    subgraph service["The system's Metal compiler service"]
-        compiler["Compiler plug-in<br/>AIR → NIR → Adreno machine code"]
+    subgraph service["系统的 Metal 编译服务"]
+        compiler["编译器插件<br/>AIR → NIR → Adreno 机器码"]
     end
-    subgraph kernel["XNU kernel"]
-        gpu["GPU driver<br/>who owns memory, what is done, who runs first"]
+    subgraph kernel["XNU 内核"]
+        gpu["GPU 驱动<br/>内存归谁、做完没有、谁先运行"]
     end
-    framework -- "shaders not in the cache" --> compiler
-    compiler -- "machine code, shader_abi.h" --> driver
+    framework -- "没有缓存的着色器" --> compiler
+    compiler -- "机器码，shader_abi.h" --> driver
     backend -- "gpu_abi.h" --> gpu
     gpu --> hw["Adreno 830"]
 ```
 
-| Module | Responsible only for | Does not know | Size |
+| 模块 | 只负责 | 不知道 | 规模 |
 | --- | --- | --- | ---: |
-| Driver `driver/` | Metal's semantics: resources, encoders, read and write conflicts | registers, kernel calls, shader intermediate code | about 13,900 lines, about 1,600 of them for Metal 4 |
-| Back end `backend/` | turning what is to be drawn into Adreno commands | Metal's objects | about 2,900 lines |
-| Compiler `compiler/` | translating shaders | devices, processes, caches | about 6,600 lines |
-| Kernel `kernel/` | Memory, timelines, order; power, frequency and recovery are the hardware driver's, below `kernel/GpuHardware.h` | Shaders, render passes | about 3,200 lines |
+| 驱动 `driver/` | Metal 的语义：资源、编码器、读写冲突 | 寄存器、内核调用、着色器中间码 | 约 13,900 行，其中 Metal 4 约 1,600 行 |
+| 后端 `backend/` | 把要画的内容变成 Adreno 命令 | Metal 对象 | 约 2,900 行 |
+| 编译器 `compiler/` | 翻译着色器 | 设备、进程、缓存 | 约 6,600 行 |
+| 内核 `kernel/` | 内存、时间线、先后；供电、调频和恢复归硬件驱动，在 `kernel/GpuHardware.h` 之下 | 着色器、渲染通道 | 约 3,200 行 |
 
-Only three headers lie between the modules, about 930 lines together. Whoever changes a module has one or two headers beside it to read, and no other outside contract.
+模块之间只有三个头文件，合计约 930 行。改动某个模块时，需要读的外部约定就是它旁边的那一两个头文件。
 
-## Key designs
+## 关键设计
 
-### Inheriting the system's base classes
+### 继承系统的基类
 
-Metal.framework has a set of base classes for GPU drivers (`_MTLDevice`, `_MTLCommandBuffer`, `_MTLRenderPipelineState` and others), from which Apple's own drivers inherit too. With them, the system handles a command buffer's states, completion callbacks, labels, function libraries and function constants. Of the protocols' 1,500 or so methods the driver implements about 680 itself, about 140 of them for Metal 4.
+Metal.framework 给各家 GPU 驱动准备了一组基类（`_MTLDevice`、`_MTLCommandBuffer`、`_MTLRenderPipelineState` 等），Apple 自己的驱动也从这里继承。继承它们以后，命令缓冲的状态流转、完成回调、标签、函数库和函数常量都由系统处理。协议里约 1,500 个方法，驱动自己实现约 680 个，其中 Metal 4 约 140 个。
 
-The host test `tests/driver_contract.py` checks the built driver one by one against the system's protocols: each required method is either implemented or registered as refused; an optional one may also be left unanswered on purpose, but then has to be listed in the test's `UNANSWERED`. None may be missing, and the argument types have to agree.
+主机测试 `tests/driver_contract.py` 拿编好的驱动对照系统的协议逐个核对：每个必需的方法要么实现，要么登记为“拒绝”；可选的方法还可以有意不回答，但要登记在测试的 `UNANSWERED` 里。不允许漏掉，参数类型也要一致。
 
-### The compiler lives in the system's compiler service
+### 编译器住在系统的编译服务里
 
-When an application creates a pipeline, Metal.framework first looks in the system's shader cache. Only when the shader is not there does the system's compiler service load this project's compiler plug-in. As a result:
+应用创建管线时，Metal.framework 先查系统的着色器缓存。没有命中，才由系统的编译服务进程加载本项目的编译器插件。由此得到：
 
-- the system does the specialization of function constants, linking, reflection, the cache on disk and the sandbox;
-- a compiler error affects that one compilation and does not take the application with it;
-- there is no compiler in the application's process, so the driver itself is less than half the size and has nothing of it to initialize at launch.
+- 函数常量特化、链接、反射、磁盘缓存和沙盒都由系统完成；
+- 编译出错只影响这一次编译，不会带走应用，系统日志里写明函数名、阶段和原因；
+- 应用进程里没有编译器，驱动本身小了一半以上，启动时不必初始化它。
 
-In the plug-in, upstream LLVM reads Metal's intermediate code, AIR, whose function constants the system has already specialized; a layer of about six thousand lines translates it to Mesa's NIR; and Mesa's ir3 compiler generates machine code. Parsing, optimization, the reconstruction of control flow and register allocation are all mature upstream code.
+插件的流程是：上游 LLVM 读入 Metal 的中间码 AIR（函数常量已由系统特化），一层约六千行的翻译变成 Mesa 的 NIR，再由 Mesa 的 ir3 编译器生成机器码。解析、优化、控制流重建、寄存器分配都是上游的成熟代码。
 
-The compiler's identity is the digest of the built plug-in and `shader_abi.h`, and is part of the cache's identity. When the source, Mesa, its patches or LLVM change, the plug-in changes with them and old machine code is no longer found. There is no version number to maintain by hand, and no way to use the wrong code.
+编译器的标识是编好的插件和 `shader_abi.h` 的摘要，写进缓存标识。源码、Mesa、补丁或 LLVM 变了，插件随之改变，旧的机器码自然失效，不需要手工改版本号，也不会错用。
 
-### Turnip as a library, not as a Vulkan driver
+### Turnip 当作库，而不是当作 Vulkan 驱动
 
-Turnip is Mesa's open source driver for Adreno. Tiled rendering, framebuffer compression, low-resolution depth culling and the known hardware errata of the A8xx are all in it and maintained upstream. This project links it in statically, and the driver calls its functions directly to create resources and record commands.
+Turnip 是 Mesa 里 Adreno 的开源驱动，A8xx 的分块渲染、帧缓冲压缩、低精度深度剔除和已知的硬件勘误都在其中，并由上游持续维护。本项目把它静态链接进来，由驱动直接调用它的函数创建资源、录制命令。
 
-These functions are Turnip's Vulkan interface, so names such as `vkCmdDraw` appear in the source. What went away is the translation layer in front of it:
+这些函数就是 Turnip 的 Vulkan 接口，所以源码里看得到 `vkCmdDraw` 这样的名字。去掉的是它前面的转译层：
 
-- shaders do not pass through SPIR-V; what Turnip receives is machine code already;
-- shaders find their resources by the convention in `shader_abi.h`, so no descriptor sets are updated for each draw;
-- there is no Vulkan loader and no validation layer, and memory, synchronization and submission use this project's kernel interface.
+- 着色器不经过 SPIR-V，交给 Turnip 的已经是机器码；
+- 着色器按 `shader_abi.h` 的约定自己找到资源，不必为每次绘制更新描述符集；
+- 没有 Vulkan 加载器和验证层，内存、同步和提交走本项目的内核接口。
 
-Before deciding whether to write the command stream ourselves as well, we worked out what it would bring. A frame of the desktop has about 26 render passes and 67 draws; with the published cost of each in both implementations, our own would save at most about another 0.07 ms of CPU and less than 0.14 ms of GPU per frame, and would cost close to thirty thousand lines that have to follow every hardware detail by themselves. The gain is not worth it, so we did not.
+是否应该连命令流也自己写，我们先算过一笔账：桌面一帧约有 26 个渲染通道、67 次绘制，按两种实现公开的单次开销，自己写每帧最多再省约 0.07 ms 的 CPU 和不到 0.14 ms 的 GPU，代价是近三万行需要自己跟进每个硬件细节的代码。这个收益不值得，所以没有做。
 
-### Barriers only where they are needed
+### 屏障只在需要的地方
 
-Metal lets applications leave out barriers and has the driver guarantee order. `Hazards.h` (about 200 lines) is the only place in the repository that decides when the GPU has to wait for itself. It records which memory each scope reads and writes, adds a barrier only where two really conflict, waits only for the hardware units that conflict, and never waits twice for the same thing.
+Metal 允许应用不写屏障，由驱动保证先后。`Hazards.h`（约 200 行）是全仓唯一决定“GPU 什么时候等自己”的地方：它记录每个作用域读写了哪些内存，只在真的冲突时加屏障，只等冲突的那几个硬件单元，已经等过的不重复等。
 
-### Two Metal interfaces, one recording layer
+### 两套 Metal 接口，一个录制层
 
-Shaders and the rules of drawing are the same in Metal 4. Four things are not: resources are given by GPU address, the application states the order, command buffers can be used again, and a compiler object makes pipelines. So Metal 4 is not a second driver here but a second way into the same recording layer:
+Metal 4 的着色器和绘制规则与以前相同，变的是四件事：资源用 GPU 地址给出，先后由应用自己声明，命令缓冲可以反复使用，编译交给单独的编译器对象。所以它不是第二个驱动，而是同一个录制层的第二个入口：
 
 ```text
-encoders and queue of Metal 3 ─┐
-                               ├→ Draws · Dispatches · Transfers → Recording → Submissions → back end
-encoders and queue of Metal 4 ─┘
+Metal 3 的编码器、队列 ─┐
+                        ├→ Draws · Dispatches · Transfers → Recording → Submissions → 后端
+Metal 4 的编码器、队列 ─┘
 ```
 
-- The recording layer is five C++ classes. `Draws`, `Dispatches` and `Transfers` record drawing, compute and copies as commands; a `Recording` holds the commands, waits and signals of one command buffer; `Submissions` submits them in order and tells when they are done. None of them knows which interface it is called from: the encoders of both only pass calls on;
-- commands take all memory by GPU address, which is how Metal 4 names it. An argument table is read when a draw needs it, so what an application changes between two draws takes effect;
-- the application's barriers and fences are carried out by the same `Hazards.h`, and wait only for the hardware units concerned;
-- a render pass recorded in parts (suspend and resume) runs as one pass, so what is in tile memory need not be written out and read back;
-- if anything in a commit could not be recorded, none of that commit runs, and the feedback gives the application the error.
+- 录制层是五个 C++ 类：`Draws`、`Dispatches`、`Transfers` 把绘制、计算和拷贝录成命令，`Recording` 保存一个命令缓冲录下的命令、等待和信号，`Submissions` 按次序提交并在完成后通知。它们不知道调用者用的是哪一套接口，两套编码器只负责转发；
+- 命令一律按 GPU 地址取内存，和 Metal 4 给资源的方式一致。绘制时才读参数表的当前内容，应用在两次绘制之间改它也能生效；
+- 应用写的屏障和栅栏由同一个 `Hazards.h` 执行，同样只等相关的硬件单元；
+- 分几段录制的渲染通道（suspend、resume）拼成一个通道执行，分块内存里的内容不必写出再读回；
+- 一次提交里有一处录制失败，这次提交就整个不执行，错误经反馈返回给应用。
 
-### Draws and dispatches that the GPU writes
+### GPU 自己写的绘制和计算
 
-A shader may write the commands of an indirect command buffer, and the same pass may then execute them. A command is therefore stored as the hardware packets of one draw or dispatch. The CPU and shaders write them by the one definition in `shader_abi.h`, and the GPU jumps to them and runs them; nothing translates in between. That makes the buffer ordinary memory: copies, resets and conflicts follow the rules that exist already. Safari's WebGPU uses it for render bundles. A dispatch has one more difficulty: its pipeline, the size of its threadgroups and their memory are known only then. The packets that bind a pipeline are therefore in the pipeline's own memory, where the command jumps to; the grid and the lengths of the threadgroup memory are in the command, where the function reads them.
+间接命令缓冲里的命令可以由着色器写，写完在同一个通道里就要执行。本项目把一条命令直接存成一次绘制或一次计算的硬件命令包：CPU 和着色器按 `shader_abi.h` 里同一份定义写入，GPU 跳过去就执行，中间没有翻译。它因此只是一块普通内存，复制、重置和读写冲突都沿用已有的规则。Safari 的 WebGPU 用它做渲染包（render bundle）。计算命令另有一处难点：管线、线程组大小和线程组内存都到派发时才定。所以绑定管线的命令包放在管线自己的内存里，命令跳过去执行；网格和各段线程组内存的长度放在命令里，函数从那里读。
 
-### Ray tracing
+### 光线追踪
 
-The Adreno 830 has a unit that tests a ray against boxes and triangles. Everything around it is the driver's: building the tree, walking it, and calling the application's intersection functions.
+Adreno 830 有一个判断光线与包围盒、三角形是否相交的硬件单元。其余的事都由驱动完成：建树、遍历、调用应用的相交函数。
 
-- **Structures.** Mesa's builder makes the tree on the GPU. Its sort of the triangles took nine tenths of the time, so it was replaced by a radix sort: a mesh of 524,288 triangles is built in 24.6 ms instead of 547. A refit moves the boxes of the tree that is there, in 5.2 ms. A structure is a range of memory and needs nothing but its address, so instances, heaps and argument buffers have no special case;
-- **Shaders.** An `intersector` runs to its end where it stands, an `intersection_query` is stepped by the shader; both become Mesa's ray queries. Intersection functions come from a function table and are called only for candidates that the unit cannot decide alone;
-- instances may hold instances, and callbacks and commands of indirect command buffers may trace rays.
+- **加速结构。** 由 Mesa 的构建器在 GPU 上建树。原来的三角形排序占了九成时间，现在换成基数排序：52 万（524,288）个三角形的网格，构建从 547 毫秒降到 24.6 毫秒。更新（refit）只挪动已有树上的包围盒，用 5.2 毫秒。加速结构就是一段内存，有地址就能用，所以实例、堆和参数缓冲都不需要特殊处理；
+- **着色器。** `intersector` 在原地一次走完，`intersection_query` 由着色器一步步推进，两者都转成 Mesa 的光线查询。相交函数来自函数表，只有硬件单元自己判断不了的相交才会调用；
+- 实例里可以再有实例；回调函数和间接命令缓冲里的命令也能追踪光线。
 
-### Mesh shaders
+### 网格着色器
 
-This GPU runs no mesh functions in its render pass. Object and mesh functions therefore run as compute before the pass and leave their meshlets in memory; then a step of the GPU gathers up to 256 meshlets into one draw. 10,000 meshlets take 1.70 ms, 2.2 times as long as an ordinary indexed draw of the same triangles; without that step it was 4.6 times, most of it for starting the draws.
+这块 GPU 不能在渲染通道里运行网格函数。所以对象函数和网格函数先作为计算运行，把生成的小网格留在内存里，再由 GPU 把每 256 个小网格合成一次绘制。1 万个小网格用 1.70 毫秒，是同样三角形普通索引绘制的 2.2 倍；没有这一步时是 4.6 倍，大部分花在启动绘制上。
 
-### Tile shaders and imageblocks
+### 瓦片着色器和 imageblock
 
-A tile function is a compute function that runs between the draws of a pass and works on what they left in the attachments. Turnip dispatches it within the pass, once for each region it renders, so nothing is written out to memory and read back in between. An implicit imageblock is the attachments themselves. One with an explicit layout is memory that lasts as long as the pass and that fragment functions and tile functions share.
+瓦片函数是在一个渲染通道的两次绘制之间运行的计算函数，直接处理前面的绘制留在附件里的内容。Turnip 在通道内、对每个渲染区域各派发一次，中间不必写回内存再读出来。隐式 imageblock 就是附件本身；显式布局的 imageblock 是一段与通道同寿命的内存，由片元函数和瓦片函数共用。
 
-### Memory for parts of a texture
+### 只给一部分贴图分配内存
 
-The kernel can leave the pages of a resource without memory. Reads then find zeros and writes are lost, as Metal has it for sparse resources, and pages get memory in the order of a queue's work. Heaps, buffers and textures of Metal 3 and placement sparse resources of Metal 4 use the same mechanism.
+内核可以让资源的某些页没有内存：读到的是零，写入丢弃，这正是 Metal 对稀疏资源的规定；分配内存的操作按队列里的先后执行。Metal 3 的稀疏堆、缓冲和贴图，以及 Metal 4 的 placement sparse 资源，用的是同一套机制。
 
-### Functions that are called
+### 可以被调用的函数
 
-The GPU has no code that several programs share. Functions from a table, binary functions and dynamic libraries are therefore linked into the pipeline when it is made, from the intermediate code that they keep. The driver refuses a function handle of another pipeline when it is set, not when it goes wrong.
+这块 GPU 没有多个程序共用的代码。因此函数表里的函数、二进制函数和动态库，都在创建管线时用它们保留的中间代码链接进来。把另一条管线的函数句柄放进表里，会在设置时就被拒绝，而不是等到画错才发现。
 
-### Compute: right, then fast
+### 计算：又对又快
 
-- **8×8 matrices.** The matrix products of MLX, PyTorch and Metal Performance Shaders rest on `simdgroup_float8x8`. Each of a simdgroup's 32 threads holds two of the elements, and a product uses the GPU's instruction for exchange between threads, without going through memory. Which thread holds what is not free to choose: the shaders of these frameworks work out row and column from the thread's number, and another layout gives wrong products;
-- **Unrolled loops.** Metal's front end leaves loops marked for the driver to unroll. Once they are, temporary arrays fit in registers. The compiler builds such functions twice and keeps the one that uses less memory;
-- **Precise maths.** Outside fast math, Metal says how many units in the last place each function may be off, and the hardware's own instructions miss that. Division, `sqrt`, `sin`, `exp`, `pow` and others correct the hardware's result, and all of them meet it. Fast math and half precision still use the hardware's instructions.
+- **8×8 矩阵。** MLX、PyTorch 和 Metal Performance Shaders 的矩阵乘法都靠 `simdgroup_float8x8`。一组 32 个线程各持两个元素，乘法用 GPU 的线程间交换指令完成，不经过内存。元素怎样分给线程不能自己定：这些框架的着色器会按线程编号自己算行列，换一种分法结果就错；
+- **循环展开。** Metal 的前端把“该展开”的标记留给驱动。展开以后，临时数组就能放进寄存器。编译器对这类函数编两遍，留下少用内存的那一遍；
+- **数学精度。** 非 fast 模式下，Metal 规定了每个函数最多差几个末位单位，硬件自带的指令达不到。除法、`sqrt`、`sin`、`exp`、`pow` 等在硬件结果上再做修正，全部满足规定。fast 模式和半精度通常使用硬件指令。对于半精度的 `fmod` 和 `frem`，编译器分两步用单精度求余，避免把中间乘积舍入到半精度。
 
-### Several programs share the GPU
+### 几个程序分用 GPU
 
-The GPU has four hardware queues. The desktop's compositor has the first and always goes ahead. Each of the other three holds the jobs of one program, and the GPU goes to the program that has used the least time, never more than 4 ms ahead. A program that has just got work interrupts a running computation at once, and that one later continues where it stopped. So the desktop and other applications stay smooth while a model trains in the background, and when the desktop is busy all the time, other programs still have a guaranteed share.
+GPU 有四条硬件队列。桌面合成器用第一条，总在最前；另外三条各放一个程序的任务，GPU 交给用掉时间最少的那个程序，领先不超过 4 毫秒。刚有任务的程序会立刻打断正在运行的计算，被打断的之后从停下的地方继续。所以后台训练模型时，桌面和别的应用照样流畅；桌面一直很忙时，其他程序也有保底的份额。
 
-### Memory and order belong to the kernel
+### 内存和先后归内核
 
-The kernel's interface has twelve methods and three kinds of object: memory, timelines and queues. Two of the methods are for OpenGL's windows only.
+内核接口只有十二个方法和三种对象：内存、时间线、队列。其中两个方法只给 OpenGL 的窗口用。
 
-- A process may free memory at any time; the kernel reclaims it once the GPU is done with it. User space has no deferred freeing and no cache keyed by address, so the structure leaves no room for stale pictures and leaked memory;
-- a submission names the IOSurfaces it uses and whether it reads or writes them. The kernel runs a reader after the writer, across processes too, and the display driver waits for a picture to be finished by the same rule;
-- when a job is done, the kernel writes the progress to a page of memory; each process has a page of its own, mapped read-only. A waiting thread sees it directly, without a system call;
-- when a program hangs the GPU, only the unfinished jobs of that queue are skipped. The GPU is back in about 7 ms, and other applications and the program's other queues go on. A computation may take as long as it likes: every second the kernel asks it to make room for others for a moment, and only a job that has not done so within five seconds counts as hung. A program that hangs the GPU three times, each within a minute of the last, gets no more of it; the compositor is exempt.
+- 进程可以随时释放内存，内核等 GPU 用完再收回。用户态没有延迟释放，也没有以地址为键的缓存，旧内容和内存泄漏这两类问题从结构上消失；
+- 提交任务时写明用到哪些 IOSurface、是读还是写。内核让读的任务排在写的后面，跨进程同样成立，显示驱动也按同一条规则等画面写完；
+- 任务完成后，内核把进度写进一页内存，每个进程有自己的一页，只读映射。等待的线程直接看到，不需要系统调用；
+- 一个程序让 GPU 卡死时，只跳过那条队列里没做完的任务，GPU 约 7 ms 内恢复，其他应用和同一程序的其他队列照常运行。计算可以运行任意长的时间：内核每秒让它暂时让出一次 GPU，五秒内没有让出的任务才判为卡死。一个程序三次让 GPU 卡死、每次相隔不到一分钟，就不能再用 GPU，合成器除外。
 
-### How a picture reaches the screen
+### 画面怎样到屏幕
 
-The compositor writes its picture in Qualcomm's bandwidth compression format (UBWC), and the display controller reads that format directly, with no decompression or copy in between. Of the extended-range formats that HDR and wide-gamut layers use, those with no direct counterpart on Adreno are drawn by the driver in a private half-precision copy and written back.
+合成器的画面用高通的带宽压缩格式（UBWC）写出，显示控制器直接读这个格式，中间不解压也不复制。macOS 要的是每色 8 位，这块画面实际存 10 位：半透明图层按 10 位混合，再由显示控制器抖动到面板的位数，柔和的渐变断层因此大为减少。HDR 和广色域图层使用的扩展范围格式，Adreno 没有直接对应的，由驱动用私有的半精度副本绘制后再写回。
 
-### OpenGL and OpenCL
+### OpenGL 和 OpenCL
 
-On Macs with Apple silicon, macOS's OpenGL and OpenCL are applications of Metal: the system's renderer turns their calls into Metal, and their shaders become the same AIR. TurnipMetal adds only what they use and Metal has no public word for: logic operations on colours, sample masks, which way a point's coordinates go, the width of lines, and the images of windows. The driver connects OpenGL's vertex and fragment functions by the names of their variables.
+苹果芯片的 Mac 上，macOS 的 OpenGL 和 OpenCL 都是 Metal 的应用：系统的渲染器把调用译成 Metal，着色器也编成同样的 AIR。TurnipMetal 只需补上它们用到、而 Metal 没有公开的几样：颜色的逻辑运算、采样掩码、点坐标的方向、线宽，以及窗口的图像。OpenGL 的顶点和片元函数由驱动按变量名连接。
 
-The kernel brings the two sides of a window together. The window server's library, in the application's process, says how big the window is; the driver leaves the image it drew under that window; and when the application flushes, the library takes the image to show it. Several OpenGL contexts may draw in one window, and all draw in the same image.
+窗口由内核牵线：窗口服务器的库在应用进程里登记窗口的大小，驱动把画好的图像放在这个窗口名下，应用刷新时，那个库取走图像去显示。同一个窗口可以有几个 OpenGL 上下文，它们画在同一张图像上。
 
-### A smooth desktop, and sparing with power
+### 桌面流畅，也要省电
 
-- Whether a render pass uses tile memory or writes to memory directly is decided by Turnip from the memory traffic it estimates for each kind of pass, corrected by the number of samples earlier runs really drew; a multisampled attachment that is not stored always uses tile memory;
-- the GPU's clock follows the time each frame really takes. The first frame of an animation starts at a clock that is high enough, and content with a fixed frame rate, such as video, may use its whole refresh interval instead of raising the clock;
-- the display, the CPU and the GPU each say how much memory bandwidth they need, and it drops to a low level when nobody does.
+- 渲染通道走分块内存还是直接写内存，由 Turnip 按每类通道估算的内存读写量选择，估算用前几次实际画出的采样数修正；多重采样而不保存的附件总是走分块内存；
+- GPU 频率跟随每帧的实际用时，动画的第一帧直接从够用的频率起步，视频这类固定帧率的内容可以用满整个刷新周期，不抬高频率；
+- 内存带宽由显示、CPU 和 GPU 各自申报，没有需要时降到低档。
 
-## Compared with other approaches
+## 与其他路线的比较
 
-There are roughly three ways in the community to give macOS the use of an Adreno GPU:
+社区里让 macOS 用上 Adreno GPU 的做法大致有三种：
 
-| | Translation | Own command stream | This project |
+| | 转译 | 自写命令流 | 本项目 |
 | --- | --- | --- | --- |
-| Examples | this project 0.6–0.14, [UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) | [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) and its Adreno 830 ports | since 0.15.0 |
-| Shaders | AIR → SPIR-V → NIR | AIR → NIR, with its own parser and optimizer | AIR → NIR, parsed by upstream LLVM |
-| Where they are compiled | the application's process | the application's process | the system's compiler service |
-| Recording | calls into Turnip through a translation layer and a Rust bridge | its own planning layer and PM4 emitter | the driver calls Turnip directly |
-| Command buffers, reflection, cache | its own | its own | the system's |
-| Runtime switches | 38 | about 330 | none |
-| Code in user space | about 54,000 lines | about 179,000 lines | about 23,000 lines |
+| 代表 | 本项目 0.6–0.14、[UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) | [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) 及其 Adreno 830 移植 | 0.15.0 起 |
+| 着色器 | AIR → SPIR-V → NIR | AIR → NIR，自写解析和优化 | AIR → NIR，解析用上游 LLVM |
+| 编译在哪里 | 应用进程 | 应用进程 | 系统的编译服务 |
+| 录制命令 | 经转译层和 Rust 桥调用 Turnip | 自写计划层和 PM4 发射器 | 驱动直接调用 Turnip |
+| 命令缓冲、反射、缓存 | 自写 | 自写 | 系统的 |
+| 运行时开关 | 38 个 | 约 330 个 | 无 |
+| 用户态代码 | 约 5.4 万行 | 约 17.9 万行 | 约 2.3 万行 |
 
-Snapintosh's [SnapMetal](https://github.com/Snapintosh/SnapMetal) lies between the last two: the way it reads shaders and inherits the system's base classes is closest to this project's, while it writes its own command stream and its kernel part uses Apple's IOGPU framework. It targets the Adreno X2-90 and was not measured on this tablet.
+Snapintosh 的 [SnapMetal](https://github.com/Snapintosh/SnapMetal) 介于后两者之间：读着色器和继承系统基类的做法和本项目最接近，命令流自己写，内核部分用 Apple 的 IOGPU 框架。它面向 Adreno X2-90，没有在这台平板上测过。
 
-On December 22, 2026 we measured an Adreno 830 port of NativeMetal ([#93](https://github.com/UniXNU/NativeMetal/pull/93), commit `2b40615`, default settings) on the same tablet and the same kernel, with the same scripts:
+2026 年 12 月 22 日，我们在同一台平板、同一个内核上，用同一套脚本测过 NativeMetal 的 Adreno 830 移植（[#93](https://github.com/UniXNU/NativeMetal/pull/93)，提交 `2b40615`，默认设置）：
 
-| Measure | Translation (0.14.1) | Own command stream | This project (0.15.0) |
+| 指标 | 转译（0.14.1） | 自写命令流 | 本项目（0.15.0） |
 | --- | ---: | ---: | ---: |
-| Dragging a window | 108–110 frames/s | 111–112 frames/s | 112 frames/s |
-| Scrolling a web page | 80–91 frames/s | 67–73 frames/s | 115 frames/s |
-| 1080p60 video | 60 frames/s | 53 frames/s, with drops | 60 frames/s |
-| Recording one compute dispatch | 12.3 µs | 2.2 µs | 1.6 µs |
-| Submitting a job and waiting for it | 204 µs | 67 µs | 24 µs |
+| 拖动窗口 | 108–110 帧/秒 | 111–112 帧/秒 | 112 帧/秒 |
+| 网页滚动 | 80–91 帧/秒 | 67–73 帧/秒 | 115 帧/秒 |
+| 1080p60 视频 | 60 帧/秒 | 53 帧/秒，有掉帧 | 60 帧/秒 |
+| 录制一次计算派发 | 12.3 µs | 2.2 µs | 1.6 µs |
+| 提交一个任务并等它做完 | 204 µs | 67 µs | 24 µs |
 
-That project is developing quickly, and these numbers stand only for that commit. It showed that the native route works on Adreno, and which optimizations matter. We did not merge it, for engineering reasons:
+那个项目仍在快速开发，这些数字只代表当时的提交。它证明了原生路线在 Adreno 上可行，也说明了哪些优化有效。我们没有直接合入它，理由是工程上的：
 
-- **A second hardware layer.** It replaces Turnip with its own emitter, tile memory management, compression and depth culling. Every hardware erratum has to be discovered again, and upstream's improvements do not carry over. By the estimate above, on a desktop this layer brings nothing one could notice.
-- **Size.** With about 180,000 lines and more than three hundred switches, one symptom can come from many combinations. For a project that has to be maintained for years and wants contributors, it matters more that one person can read all of it.
-- **The problem was structure, not speed.** Garbled pictures, growing memory and the return to the login window came from keeping the same fact in several places. A faster front end does not solve that; ownership had to move into the kernel.
+- **重复的硬件层。** 它用自己的发射器、分块内存管理、压缩和深度剔除代码替代 Turnip。每个硬件勘误都要自己再踩一次，上游的改进也接不上。按前面的估算，这一层在桌面上换不来可感知的收益。
+- **规模。** 约十八万行代码和三百多个开关，使同一个现象可能来自很多组合。对一个要长期维护、欢迎贡献者参与的项目，能被一个人完整读懂更重要。
+- **问题在结构，不在速度。** 花屏、内存增长、被踢回登录界面，来自“同一件事多处记录”。换一个更快的前端不能解决，必须把归属收进内核。
 
-Each route has its strengths. An own command stream uses less CPU when recording very many small draws, which favours games with thousands of them; translation can use existing Vulkan tools and suits supporting a new GPU quickly.
+两条路线也各有所长。自写命令流录制大量小绘制时更省 CPU，对绘制数上千的游戏更有利；转译路线能沿用现成的 Vulkan 工具，适合快速支持一款新 GPU。
 
-## Verification
+## 验证
 
-- **Conformance**: 360 cases run on the tablet and cover resources, blending, multisampling, tessellation, indirect commands, argument buffers, events, ray tracing, mesh and tile shaders, sparse resources, Metal 4 and recovery from faults. Their results are compared with references computed independently from the specification, in `tests/conformance/`;
-- **Shaders**: of the 26,990 functions in the shader libraries on the system volume of macOS 27.3, 26,956 compile (99.87%). Every function that is refused says why;
-- **Compute frameworks**: MLX's own tests, one by one; 16 operations and a training run of PyTorch, with the same results as on the CPU;
-- **The system's compute libraries**: about 480 operations of MPSGraph, Metal Performance Shaders, Core Image, Vision and Core ML, each compared with a reference on the CPU and with the previous version;
-- **Host tests**: conflicts, the return of memory, the command streams the back end records and the kernel's scheduling each have tests that need no tablet; `tools/test` runs them;
-- **The desktop**: scrolling, dragging, Mission Control, video playback, sleep and wake, and ten rounds of long running, checked for frame rates, memory growth, GPU errors and crash reports.
+- **一致性测试**：360 个用例在平板上运行，覆盖资源、混合、多重采样、曲面细分、间接命令、参数缓冲、事件、光线追踪、网格与 tile 着色器、稀疏资源、Metal 4 和故障恢复，结果与按规范独立算出的参考值比较，`tests/conformance/`；
+- **着色器**：macOS 27.3 系统卷里着色器库的 26,990 个函数，编过 26,956 个（99.87%）。拒绝的函数都写明原因；
+- **计算框架**：MLX 自带的测试逐项运行；PyTorch 的 16 种运算和一次训练与 CPU 的结果一致；
+- **系统计算库**：MPSGraph、Metal Performance Shaders、Core Image、Vision 和 Core ML 的约 480 项运算，与 CPU 参考和上一版逐项比较；
+- **主机测试**：读写冲突、内存归还、后端录制的命令流和内核的调度各有不需要平板的测试，由 `tools/test` 运行；
+- **桌面**：滚动、拖动、调度中心、视频播放、睡眠唤醒和十轮长时间运行，检查帧率、内存增长、GPU 错误和崩溃报告。
 
-## Not supported
+## 目前不支持
 
-Whether something is supported can be asked of the device. What it lacks fails with an error when an object is made, or fails the command buffer; it is never ignored.
+是否支持都可以向设备查询。缺少的功能会在创建对象时返回错误，或者让命令缓冲以错误结束，不会被忽略。
 
-- Ray tracing: motion, curves, and writing structures to files;
-- indirect command buffers: mesh draws, barriers between render commands, and raster, depth or stencil state of their own;
-- tile shaders: imageblocks with several samples a pixel, passes of several layers, and `BGR5A1`, `B5G6R5`, `ABGR4` and `A1BGR5` attachments. Programs ask for tile shaders by the family Apple 4, which has the first of these and is not reported;
-- vertex amplification above two views, or together with tessellation or mesh functions;
-- rasterization rate maps save shading, not memory: the picture keeps its size. A map has one layer;
-- GPU counters other than timestamps where a pass begins and ends, and the counters of accesses to sparse textures;
-- an `fma()` that rounds once: this GPU rounds a multiplication and its addition separately, also in `a * b + c` of halves, so the last place may differ from an Apple GPU's.
+- 光线追踪：运动模糊、曲线，以及把加速结构写进文件；
+- 间接命令缓冲：网格绘制、渲染命令之间的屏障，以及命令自带的光栅、深度和模板状态；
+- 瓦片着色器：多重采样的 imageblock、多层的渲染通道，以及 `BGR5A1`、`B5G6R5`、`ABGR4`、`A1BGR5` 格式的附件。应用通过 Apple 4 家族查询瓦片着色器，这个家族包含上面第一项，所以没有报告；
+- 顶点放大：超过两个视图，或与曲面细分、网格函数同时使用；
+- 可变光栅化率只减少着色次数，不减少内存：画面大小不变。一张速率图只有一层；
+- 除一个通道开始和结束的时间戳以外的 GPU 计数器，以及稀疏贴图的访问计数；
+- 只舍入一次的 `fma()`：这块 GPU 的乘加舍入两次，半精度的 `a * b + c` 也是，末位可能和 Apple GPU 不同。
 
-The GPU families reported are Apple 1–3, Mac 1–2, Common 1–3 and Metal 4.
+GPU 家族报告 Apple 1–3、Mac 1–2、Common 1–3 和 Metal 4。
 
-## Sources and thanks
+## 来源与致谢
 
-TurnipMetal is not a port of an existing project, is a separate code base from [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal), and is not an official part of Mesa. Its code in user space was written anew for the structure above, and compared passage by passage with the public Metal drivers of the community about 1% is the same, all of it method declarations and forwarding that Metal's interface dictates. But every part of it stands on the work of others:
+TurnipMetal 不是某个现有项目的移植版，和 [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) 是两套代码，也不是 Mesa 的官方项目。用户态的代码按上面的结构重新写成，和社区里公开的 Metal 驱动逐段比对，相同的约占 1%，都是 Metal 接口决定的方法声明和转发。但它的每一部分都建立在别人的工作上：
 
-| Part | Code used directly | Approaches learned from others |
+| 部分 | 直接使用的代码 | 借鉴的做法 |
 | --- | --- | --- |
-| Back end | Turnip in [Mesa](https://mesa3d.org/); three patches take changes by [Leo Zhang](https://github.com/lenzhang/UniXNU-xiaomipad8pro), [HuJK](https://github.com/Droid-VM/UniXNU) and [Thxsry](https://github.com/Thxsry/unixnu-elden) | Drawing in order only for shaders that really read the attachments: the Adreno 830 ports of NativeMetal |
-| Compiler | The bitcode reader of [LLVM](https://llvm.org/); NIR and ir3 in Mesa | Reading AIR with LLVM and generating NIR directly, refusing what cannot be reproduced exactly, and a versioned binding convention: Snapintosh's [air2ir3](https://github.com/Snapintosh/air2ir3); compiling outside the application's process: Leo Zhang |
-| Driver | | Inheriting the system's base classes: Snapintosh's [SnapMetal](https://github.com/Snapintosh/SnapMetal) |
-| Kernel | Power-up, firmware and command ring of the GPU: Shad0w23333's [Adreno830](https://github.com/Shad0w23333/Adreno830) and [UniXNU-Pagani_SM8750](https://github.com/Shad0w23333/UniXNU-Pagani_SM8750); page tables and command packets: UniXNU's [ArmSmmu4K](https://github.com/UniXNU/ArmSmmu4K) and [AdrenoPM4](https://github.com/UniXNU/AdrenoPM4); the accelerator object: [macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM) | An interface of one small table: Asahi and NVK in Mesa |
+| 后端 | [Mesa](https://mesa3d.org/) 的 Turnip；三个补丁里的改动来自 [Leo Zhang](https://github.com/lenzhang/UniXNU-xiaomipad8pro)、[HuJK](https://github.com/Droid-VM/UniXNU) 和 [Thxsry](https://github.com/Thxsry/unixnu-elden) | 只让真正读取附件的着色器按顺序绘制：NativeMetal 的 Adreno 830 移植 |
+| 编译器 | [LLVM](https://llvm.org/) 的中间码读取，Mesa 的 NIR 和 ir3 | 用 LLVM 读 AIR 再直接生成 NIR，不能精确复现的就拒绝，绑定约定带版本：Snapintosh 的 [air2ir3](https://github.com/Snapintosh/air2ir3)；在应用进程之外编译：Leo Zhang |
+| 驱动 | | 继承系统的基类：Snapintosh 的 [SnapMetal](https://github.com/Snapintosh/SnapMetal) |
+| 内核 | GPU 的上电、固件和命令环：Shad0w23333 的 [Adreno830](https://github.com/Shad0w23333/Adreno830) 和 [UniXNU-Pagani_SM8750](https://github.com/Shad0w23333/UniXNU-Pagani_SM8750)；页表和命令包：UniXNU 的 [ArmSmmu4K](https://github.com/UniXNU/ArmSmmu4K) 和 [AdrenoPM4](https://github.com/UniXNU/AdrenoPM4)；加速器对象：[macOS-DroidVM](https://github.com/Droid-VM/macOS-DroidVM) | 把接口收成一张小表：Mesa 的 Asahi 和 NVK |
 
-Thanks also to:
+还要感谢：
 
-- the contributors of freedreno: without their long work on Adreno this driver would not exist;
-- the authors of [metal2vulkan](https://github.com/steelbrain/metal2vulkan) and [UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal), on which the graphics of 0.6 to 0.14 were built;
-- the authors of [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal), and @deanu, @BapiGso, @stmtc233 and @Pidbid for the Adreno 830 ports and measurements they published.
+- freedreno 的贡献者：没有他们对 Adreno 的长期工作，就没有这个驱动；
+- [metal2vulkan](https://github.com/steelbrain/metal2vulkan) 和 [UniXNU/AdrenoMetal](https://github.com/UniXNU/AdrenoMetal) 的作者：0.6 到 0.14 的图形建立在它们之上；
+- [UniXNU/NativeMetal](https://github.com/UniXNU/NativeMetal) 的各位作者，以及 @deanu、@BapiGso、@stmtc233、@Pidbid 公开的 Adreno 830 移植和实测。
 
-The commits the code comes from and their licences are in [NOTICE](../NOTICE) and in the patches of `mesa/`.
+代码的来源提交和许可见 [NOTICE](../NOTICE) 和 `mesa/` 各补丁的说明。

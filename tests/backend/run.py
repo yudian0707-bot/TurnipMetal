@@ -26,6 +26,8 @@ def main():
     objects = [driver.compile(HERE / name, 'device.cc', output / (name + '.o'), '-I' + str(HERE), '-fexceptions')
                for name in ('backend_test.cpp', 'fake_kernel.cpp')]
     run('c++', '-fsanitize=address,undefined', *objects, output / 'driver/libadreno.a', *libraries, '-o', output / 'backend-test')
+    # tools/test only shows the output of a failing test.
+    os.environ.setdefault('UBSAN_OPTIONS', 'halt_on_error=1')
     run(output / 'backend-test', shaders)
 
 

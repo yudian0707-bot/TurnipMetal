@@ -79,6 +79,7 @@ enum : uint32_t {
     A740_CP_RESET_ALL = 0xfu,
 
     /* CP_SET_MARKER payload values. */
+    A740_CP_SET_MARKER_DIRECT_RENDER = 1u,
     A740_CP_SET_MARKER_IB1LIST_START = 0xdu,
     A740_CP_SET_MARKER_IB1LIST_END = 0xeu,
     A740_CP_SET_MARKER_IFPC_ENABLE = 0x100u,

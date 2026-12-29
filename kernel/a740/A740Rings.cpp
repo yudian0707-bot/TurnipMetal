@@ -28,12 +28,13 @@ IOReturn A740Rings::attach(const A740RingIo &io, const A740GpuBuffer *buffers, u
         return rings->failed() ? kIOReturnTimeout : kIOReturnSuccess;
     };
 
-    /* struct a7xx_cp_smmu_info. All clients share one GpuSpace, so ttbr0 is written once here. */
+    /* struct a7xx_cp_smmu_info. All clients share one GpuSpace, so ttbr0 (and its ASID) is written once here. */
+    const uint32_t asid = uint32_t(ttbr0 >> 48) ? uint32_t(ttbr0 >> 48) : A740_PREEMPT_SMMU_INFO_ASID;
     const struct {
         uint32_t magic, reserved;
         uint64_t ttbr0;
         uint32_t asid, context_idr, context_bank;
-    } smmu = {A740_PREEMPT_SMMU_INFO_MAGIC, 0, ttbr0, A740_PREEMPT_SMMU_INFO_ASID, 0, 0};
+    } smmu = {A740_PREEMPT_SMMU_INFO_MAGIC, 0, ttbr0, asid, 0, 0};
     memcpy(buffers[A740BufferSmmuInfo].cpu, &smmu, sizeof smmu);
     smmu_iova_ = buffers[A740BufferSmmuInfo].iova;
 
@@ -108,7 +109,8 @@ void A740Rings::restart()
     __atomic_store_n(&switching_, 0u, __ATOMIC_RELEASE);
     __atomic_store_n(&failed_, false, __ATOMIC_RELEASE);
     stopped_ = working_ = false;
-    waiting_ = until_ = 0;
+    waiting_ = until_ = asked_ = last_nudge_ = 0;
+    nudges_ = 0;
 }
 
 void A740Rings::wipe()
@@ -201,6 +203,7 @@ unsigned A740Rings::turn(uint64_t *again)
 IOReturn A740Rings::leave(unsigned to)
 {
     A740Ring &ring = ring_[current_];
+    const bool wasIdle = !busy(current_);
     next_ = to;
     if (working_ && to != Desktop)
         __atomic_store_n(&used_[to], used_[to] + GpuNsToAbs(InterruptNs), __ATOMIC_RELAXED);
@@ -221,18 +224,43 @@ IOReturn A740Rings::leave(unsigned to)
         if (current_ == Desktop) releaseOob();
         return status;
     }
-    asked_ = GpuNow();
+    asked_ = last_nudge_ = GpuNow();
+    nudges_ = 0u;
     __atomic_store_n(&switching_, 1u, __ATOMIC_RELEASE);
-    return ring.writeFenced(A740_CP_CONTEXT_SWITCH_CNTL, A740_CP_CONTEXT_SWITCH_CNTL_VALUE, 1,
-                            A740_AHB_FENCE_STATUS_WRITEDROPPED1);
+    status = ring.writeFenced(A740_CP_CONTEXT_SWITCH_CNTL, A740_CP_CONTEXT_SWITCH_CNTL_VALUE, 1,
+                              A740_AHB_FENCE_STATUS_WRITEDROPPED1);
+    if (!status && wasIdle) {
+        /* A740 SQE stays idle with STOP=1 if the current ring already passed YIELD; nudge it now. */
+        status = ring.nudgeYield();
+        if (!status) {
+            ++nudges_;
+            __atomic_fetch_add(&total_nudges_, 1u, __ATOMIC_RELAXED);
+        }
+    }
+    return status;
 }
 
 bool A740Rings::arrived()
 {
     uint32_t cntl = 0;
-    if (io_.read32(io_.cookie, A740_CP_CONTEXT_SWITCH_CNTL, &cntl) ||
-        (cntl & A740_CP_CONTEXT_SWITCH_CNTL_STOP))
+    if (io_.read32(io_.cookie, A740_CP_CONTEXT_SWITCH_CNTL, &cntl))
         return false;
+    if (cntl & A740_CP_CONTEXT_SWITCH_CNTL_STOP) {
+        const uint64_t now = GpuNow();
+        if (!busy(current_) && nudges_ < MaxSwitchNudges &&
+            now > last_nudge_ && (now - last_nudge_) >= GpuNsToAbs(NudgeIntervalNs)) {
+            A740Ring &ring = ring_[current_];
+            if (!ring.writeFenced(A740_CP_CONTEXT_SWITCH_CNTL, 0u, 1, A740_AHB_FENCE_STATUS_WRITEDROPPED1) &&
+                !ring.writeFenced(A740_CP_CONTEXT_SWITCH_CNTL, A740_CP_CONTEXT_SWITCH_CNTL_VALUE, 1,
+                                  A740_AHB_FENCE_STATUS_WRITEDROPPED1) &&
+                !ring.nudgeYield()) {
+                last_nudge_ = now;
+                ++nudges_;
+                __atomic_fetch_add(&total_nudges_, 1u, __ATOMIC_RELAXED);
+            }
+        }
+        return false;
+    }
     (void)setKeepalive(false);
     const uint64_t now = GpuNow();
     charge(now);

@@ -280,12 +280,53 @@ size_t A740Ring::between(uint32_t *words) const
 
 IOReturn A740Ring::begin()
 {
-    uint32_t words[2u + A740RingSwitchWords + A740RingYieldWords], wptr = 0;
-    const uint32_t off = 0;
-    size_t n = packet(words, 0, A740_PM4_CP_SET_PROTECTED_MODE, &off, 1);
+    /* 32 dwords (128 bytes = 4 * A740_RING_BLOCK_BYTES): match verified A740 restorePreemptState()
+     * so CP_SET_PSEUDO_REG / CP_SET_AMBLE execute on SYNC|BR and CP_CONTEXT_SWITCH_YIELD executes
+     * on BOTH with balanced IFPC markers, without dropping CP_PROTECT_CNTL via CP_SET_PROTECTED_MODE(0). */
+    uint32_t words[A740RingBeginWords] = {}, wptr = 0;
+    const uint32_t both = A740_CP_THREAD_BOTH;
+    const uint32_t br = A740_CP_THREAD_SYNC | A740_CP_THREAD_BR;
+    const uint32_t ifpcOff = A740_CP_SET_MARKER_IFPC_DISABLE;
+    const uint32_t ifpcOn = A740_CP_SET_MARKER_IFPC_ENABLE;
+    size_t n = packet(words, 0, A740_PM4_CP_THREAD_CONTROL, &both, 1);
+    if (n) n = packet(words, n, A740_PM4_CP_SET_MARKER, &ifpcOff, 1);
+    if (n) n = packet(words, n, A740_PM4_CP_THREAD_CONTROL, &br, 1);
     if (n) n = switchWords(words, n);
+    if (n) n = packet(words, n, A740_PM4_CP_THREAD_CONTROL, &both, 1);
+    if (n) n = packet(words, n, A740_PM4_CP_SET_MARKER, &ifpcOn, 1);
     if (n) n = yieldPacket(words, n);
-    return n ? submitRaw(words, n, &wptr) : poison();
+    return n == A740RingBeginWords ? submitRaw(words, n, &wptr) : poison();
+}
+
+IOReturn A740Ring::nudgeYield()
+{
+    /* A740 SQE will not clear CP_CONTEXT_SWITCH_CNTL.STOP on an idle ring (RPTR == WPTR) that
+     * already passed IB1LIST_END/IFPC_ENABLE without a fresh bracketed YIELD (Adreno740 verified).
+     * Called directly from A740Rings::leave()/arrived() under lock_, so advance WPTR without io_.more. */
+    if (!attached_ || poisoned()) return kIOReturnNotReady;
+    const uint32_t size_words = uint32_t(ring_bytes_ / 4u), mask = size_words - 1u;
+    const uint32_t rptr = __atomic_load_n(&fence_[A740_MEMPTRS_RPTR / 4u], __ATOMIC_ACQUIRE);
+    if (rptr >= size_words) return poison();
+    const uint32_t used = (next_ - rptr) & mask;
+    if (A740RingNudgeWords + A740RingGapWords > size_words - used) return kIOReturnBusy;
+    uint32_t words[A740RingNudgeWords] = {};
+    const uint32_t br = A740_CP_THREAD_SYNC | A740_CP_THREAD_BR;
+    const uint32_t both = A740_CP_THREAD_BOTH;
+    const uint32_t mDirect = A740_CP_SET_MARKER_DIRECT_RENDER;
+    const uint32_t ifpcOff = A740_CP_SET_MARKER_IFPC_DISABLE;
+    const uint32_t ifpcOn = A740_CP_SET_MARKER_IFPC_ENABLE;
+    size_t n = packet(words, 0, A740_PM4_CP_THREAD_CONTROL, &br, 1);
+    if (n) n = switchWords(words, n);
+    if (n) n = packet(words, n, A740_PM4_CP_THREAD_CONTROL, &both, 1);
+    if (n) n = packet(words, n, A740_PM4_CP_SET_MARKER, &mDirect, 1);
+    if (n) n = packet(words, n, A740_PM4_CP_SET_MARKER, &ifpcOff, 1);
+    if (n) n = packet(words, n, A740_PM4_CP_SET_MARKER, &ifpcOn, 1);
+    if (n) n = yieldPacket(words, n);
+    if (n != A740RingNudgeWords) return poison();
+    for (uint32_t i = 0; i < A740RingNudgeWords; ++i) ring_[(next_ + i) & mask] = words[i];
+    if (io_.barrier(io_.cookie)) return poison();
+    __atomic_store_n(&next_, (next_ + A740RingNudgeWords) & mask, __ATOMIC_RELEASE);
+    return catchUp();
 }
 
 IOReturn A740Ring::rest()

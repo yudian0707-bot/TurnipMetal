@@ -31,6 +31,8 @@ public:
     static constexpr uint64_t AheadNs = 4000000;
     static constexpr uint64_t InterruptNs = 1000000;
     static constexpr uint64_t SwitchNs = 5000000000;
+    static constexpr uint64_t NudgeIntervalNs = 2000000;
+    static constexpr uint32_t MaxSwitchNudges = 4u;
 
     IOReturn attach(const A740RingIo &, const A740GpuBuffer *buffers, uint64_t ttbr0);
     void restart();
@@ -55,6 +57,9 @@ public:
         return all - __atomic_load_n(&switching_, __ATOMIC_ACQUIRE);
     }
     bool failed() const { return __atomic_load_n(&failed_, __ATOMIC_ACQUIRE); }
+    bool switching() const { return __atomic_load_n(&switching_, __ATOMIC_ACQUIRE) != 0u; }
+    uint32_t nudgeCount() const { return __atomic_load_n(&total_nudges_, __ATOMIC_RELAXED); }
+    const A740Ring &ringAt(unsigned ring) const { return ring_[ring]; }
     bool oobHeld() const { GpuHeld held(lock_); return oob_held_; }
     bool overdue(uint64_t now) const {
         return __atomic_load_n(&switching_, __ATOMIC_ACQUIRE) && int64_t(now - asked_) >= int64_t(GpuNsToAbs(SwitchNs));
@@ -71,7 +76,8 @@ private:
     mutable GpuSpin lock_;
     uint32_t current_ = Desktop, next_ = Desktop, switching_ = 0;
     bool stopped_ = false, failed_ = false, keepalive_ = false, oob_held_ = false;
-    uint64_t asked_ = 0;
+    uint64_t asked_ = 0, last_nudge_ = 0;
+    uint32_t nudges_ = 0, total_nudges_ = 0;
     uint64_t waiting_ = 0, until_ = 0;
     uint64_t used_[Count]{};
     uint64_t least_ = 0;

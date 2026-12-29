@@ -82,8 +82,9 @@ class Machine : public GpuModel {
         }
         r->dropped_ = 0;
         if (reg == A740_CP_RB_WPTR) {
+            const bool idleNudge = r->leaving() && r->keepalive_ == 1u && r->oob_count_ == 1;
             const int want_oob = r->loaded_ == GpuRings::Desktop ? 0 : 1;
-            CHECK(!r->leaving() && !r->keepalive_ && r->oob_count_ == want_oob &&
+            CHECK((idleNudge || (!r->leaving() && !r->keepalive_ && r->oob_count_ == want_oob)) &&
                   value == r->rings[r->loaded_].writeIndex());
             r->rings_[r->loaded_].wptr = value;
         }
@@ -92,10 +93,15 @@ class Machine : public GpuModel {
         if (reg - A740_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR < 2u)
             half(r->restore_, reg != A740_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR);
         if (reg == A740_CP_CONTEXT_SWITCH_CNTL) {
-            CHECK(!r->leaving() && value == A740_CP_CONTEXT_SWITCH_CNTL_VALUE &&
-                  r->keepalive_ == 1u && r->oob_count_ == 1 &&
-                  r->smmu_info_ == GpuSmmuInfoIova && r->gmem_save_restore_ == 1u);
-            r->cntl_ = value;
+            if (value == 0u) {
+                CHECK(r->leaving() && r->keepalive_ == 1u && r->oob_count_ == 1);
+                r->cntl_ = 0u;
+            } else {
+                CHECK(!r->leaving() && value == A740_CP_CONTEXT_SWITCH_CNTL_VALUE &&
+                      r->keepalive_ == 1u && r->oob_count_ == 1 &&
+                      r->smmu_info_ == GpuSmmuInfoIova && r->gmem_save_restore_ == 1u);
+                r->cntl_ = value;
+            }
         }
         return r->asleep;
     }
@@ -209,7 +215,8 @@ public:
 
         const auto *info = static_cast<const uint32_t *>(memory_[A740BufferSmmuInfo].mapping());
         CHECK(info[0] == A740_PREEMPT_SMMU_INFO_MAGIC &&
-              (info[2] | (uint64_t(info[3]) << 32)) == ttbr0);
+              (info[2] | (uint64_t(info[3]) << 32)) == ttbr0 &&
+              info[4] == Asid);
 
         const auto *post = static_cast<const uint32_t *>(memory_[A740BufferPostamble].mapping());
         CHECK(post[0] == a740Pm4Type4(A740_RBBM_PERFCTR_SRAM_INIT_CMD, 1u) && post[1] == 1u &&

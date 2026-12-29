@@ -59,6 +59,8 @@ enum : uint32_t {
     A740RingYieldWords = 5u,
     A740RingMarkerWords = 2u,
     A740RingBetweenWords = 8u,
+    A740RingBeginWords = 32u,
+    A740RingNudgeWords = 32u,
     A740RingPrologueWords = 13u + A740RingSwitchWords,
     A740RingResetWords = 26u,
     A740RingFenceWords = 7u,
@@ -98,6 +100,7 @@ public:
     IOReturn submitRaw(const uint32_t *words, size_t word_count, uint32_t *wptr);
     size_t between(uint32_t *words) const;
     IOReturn begin();
+    IOReturn nudgeYield();
     IOReturn rest();
     IOReturn writeFenced(uint32_t reg, uint64_t value, unsigned words, uint32_t dropped);
     IOReturn catchUp();
@@ -110,6 +113,8 @@ public:
     uint32_t lastSubmitted() const { return __atomic_load_n(&issued_, __ATOMIC_ACQUIRE); }
     uint32_t completed() const { return __atomic_load_n(&fence_[A740_MEMPTRS_FENCE / 4u], __ATOMIC_ACQUIRE); }
     uint32_t writeIndex() const { return __atomic_load_n(&next_, __ATOMIC_ACQUIRE); }
+    uint32_t given() const { return given_; }
+    uint32_t rptrShadow() const { return __atomic_load_n(&fence_[A740_MEMPTRS_RPTR / 4u], __ATOMIC_ACQUIRE); }
     size_t ringBytes() const { return ring_bytes_; }
     uint64_t ringIova() const { return ring_iova_; }
     uint64_t memptrsIova() const { return fence_iova_; }

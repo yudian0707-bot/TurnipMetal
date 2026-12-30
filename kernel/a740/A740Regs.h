@@ -26,6 +26,7 @@ enum : uint32_t {
     A740_MEMPTRS_BV_FENCE = 12u,
 
     /* GPU register dword offsets (a6xx.xml). */
+    A740_RBBM_STATUS = 0x0210u,
     A740_RBBM_PERFCTR_SRAM_INIT_CMD = 0x050eu,
     A740_RBBM_PERFCTR_SRAM_INIT_STATUS = 0x050fu,
     A740_CP_RB_BASE = 0x0800u,

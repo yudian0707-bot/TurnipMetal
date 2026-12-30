@@ -31,6 +31,7 @@ public:
     static constexpr uint64_t AheadNs = 4000000;
     static constexpr uint64_t InterruptNs = 1000000;
     static constexpr uint64_t SwitchNs = 5000000000;
+    static constexpr uint64_t FirstIdleCheckNs = 200000;
     static constexpr uint64_t NudgeIntervalNs = 2000000;
     static constexpr uint32_t MaxSwitchNudges = 16u;
 

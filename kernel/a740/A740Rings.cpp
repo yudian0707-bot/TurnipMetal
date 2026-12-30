@@ -229,18 +229,14 @@ IOReturn A740Rings::leave(unsigned to)
     __atomic_store_n(&switching_, 1u, __ATOMIC_RELEASE);
     status = ring.writeFenced(A740_CP_CONTEXT_SWITCH_CNTL, A740_CP_CONTEXT_SWITCH_CNTL_VALUE, 1,
                               A740_AHB_FENCE_STATUS_WRITEDROPPED1);
-    if (!status && wasIdle) {
-        /* A740 SQE stays idle with STOP=1 if the current ring already passed YIELD; nudge it now. */
-        status = ring.nudgeYield();
-        if (!status) {
-            ++nudges_;
-            __atomic_fetch_add(&total_nudges_, 1u, __ATOMIC_RELAXED);
-        }
-    }
-    /* Always arm a fast 2ms follow-up check while switching_ is set so a ring that drains
-     * right before STOP latches never waits 1s for tick(). */
+    /* Never call ring.nudgeYield() inline right after writing CP_CONTEXT_SWITCH_CNTL=STOP:
+     * emitFramedFence() fires CP_EVENT_WRITE7(IRQ) 9 dwords before CP_CONTEXT_SWITCH_YIELD, so
+     * !busy(current_) is already true while SQE is about to hit YIELD and switch CP_RB_BASE to
+     * next_. Writing current_'s CP_RB_WPTR concurrently would smash next_'s live WPTR register.
+     * Instead arm a short alarm (200 us when idle, 2 ms otherwise) and only nudge in arrived()
+     * after confirming CP_RB_BASE == current_, RBBM_STATUS idle, and RPTR == WPTR == given_. */
     if (!status) {
-        const uint64_t checkAt = asked_ + GpuNsToAbs(NudgeIntervalNs);
+        const uint64_t checkAt = asked_ + GpuNsToAbs(wasIdle ? FirstIdleCheckNs : NudgeIntervalNs);
         if (!alarm_at_ || checkAt < alarm_at_) {
             alarm_at_ = checkAt;
             GpuCallEnterDelayed(alarm_, checkAt);
@@ -251,8 +247,10 @@ IOReturn A740Rings::leave(unsigned to)
 
 bool A740Rings::arrived()
 {
-    uint32_t cntl = 0;
-    if (io_.read32(io_.cookie, A740_CP_CONTEXT_SWITCH_CNTL, &cntl)) {
+    uint32_t cntl = 0, baseLo = 0u, baseHi = 0u;
+    if (io_.read32(io_.cookie, A740_CP_CONTEXT_SWITCH_CNTL, &cntl) ||
+        io_.read32(io_.cookie, A740_CP_RB_BASE, &baseLo) ||
+        io_.read32(io_.cookie, A740_CP_RB_BASE + 1u, &baseHi)) {
         const uint64_t checkAt = GpuNow() + GpuNsToAbs(NudgeIntervalNs);
         if (!alarm_at_ || checkAt < alarm_at_) {
             alarm_at_ = checkAt;
@@ -260,26 +258,44 @@ bool A740Rings::arrived()
         }
         return false;
     }
+    const uint64_t hwBase = (uint64_t(baseHi) << 32) | baseLo;
     if (cntl & A740_CP_CONTEXT_SWITCH_CNTL_STOP) {
         const uint64_t now = GpuNow();
         A740Ring &ring = ring_[current_];
-        uint32_t hwRptr = 0u;
-        /* Check hardware ring drain (CP_RB_RPTR == given_), not software !busy(current_):
-         * new submissions to current_ while switching_ == 1 advance next_/issued_ without
-         * writing CP_RB_WPTR, which previously masked hardware idleness and deadlocked sw=1. */
-        const bool hwIdle = !io_.read32(io_.cookie, A740_CP_RB_RPTR, &hwRptr) && hwRptr == ring.given();
-        if (hwIdle && nudges_ < MaxSwitchNudges &&
-            now > last_nudge_ && (now - last_nudge_) >= GpuNsToAbs(NudgeIntervalNs)) {
-            const IOReturn kick =
-                !ring.writeFenced(A740_CP_CONTEXT_SWITCH_CNTL, 0u, 1, A740_AHB_FENCE_STATUS_WRITEDROPPED1) &&
-                !ring.writeFenced(A740_CP_CONTEXT_SWITCH_CNTL, A740_CP_CONTEXT_SWITCH_CNTL_VALUE, 1,
-                                  A740_AHB_FENCE_STATUS_WRITEDROPPED1)
-                ? (ring.writeIndex() != ring.given() ? ring.catchUp() : ring.nudgeYield())
-                : kIOReturnIOError;
-            if (!kick) {
-                last_nudge_ = now;
-                ++nudges_;
-                __atomic_fetch_add(&total_nudges_, 1u, __ATOMIC_RELAXED);
+        const uint64_t waitNs = nudges_ == 0u ? FirstIdleCheckNs : NudgeIntervalNs;
+        /* Only nudge when hardware is provably parked in waitin on current_ (matching
+         * NativeAdrenoPreempt::idleStuck): CP_RB_BASE == current_, RBBM_STATUS idle (<= 1),
+         * CP_RB_RPTR == CP_RB_WPTR == ring.given(), and STOP still set on re-read. Never touch
+         * CP_CONTEXT_SWITCH_CNTL or CP_RB_WPTR while hardware is busy or already on next_. */
+        if (hwBase == ring.ringIova() && nudges_ < MaxSwitchNudges &&
+            now > last_nudge_ && (now - last_nudge_) >= GpuNsToAbs(waitNs)) {
+            uint32_t rbbm = 0u, hwRptr = 0u, hwWptr = 0u, cntl2 = 0u, baseLo2 = 0u, baseHi2 = 0u;
+            const bool parked =
+                !io_.read32(io_.cookie, A740_RBBM_STATUS, &rbbm) && !(rbbm & ~1u) &&
+                !io_.read32(io_.cookie, A740_CP_RB_RPTR, &hwRptr) &&
+                !io_.read32(io_.cookie, A740_CP_RB_WPTR, &hwWptr) &&
+                hwRptr == hwWptr && hwRptr == ring.given() &&
+                !io_.read32(io_.cookie, A740_CP_RB_BASE, &baseLo2) &&
+                !io_.read32(io_.cookie, A740_CP_RB_BASE + 1u, &baseHi2) &&
+                ((uint64_t(baseHi2) << 32) | baseLo2) == ring.ringIova() &&
+                !io_.read32(io_.cookie, A740_CP_CONTEXT_SWITCH_CNTL, &cntl2) &&
+                (cntl2 & A740_CP_CONTEXT_SWITCH_CNTL_STOP);
+            if (parked) {
+                const IOReturn kick =
+                    !ring.writeFenced(A740_CP_CONTEXT_SWITCH_CNTL, 0u, 1, A740_AHB_FENCE_STATUS_WRITEDROPPED1) &&
+                    !ring.writeFenced(A740_CP_CONTEXT_SWITCH_SMMU_INFO, smmu_iova_, 2,
+                                      A740_AHB_FENCE_STATUS_WRITEDROPPED1) &&
+                    !ring.writeFenced(A740_CP_CONTEXT_SWITCH_PRIV_NON_SECURE_RESTORE_ADDR, record_iova_[next_], 2,
+                                      A740_AHB_FENCE_STATUS_WRITEDROPPED1) &&
+                    !ring.writeFenced(A740_CP_CONTEXT_SWITCH_CNTL, A740_CP_CONTEXT_SWITCH_CNTL_VALUE, 1,
+                                      A740_AHB_FENCE_STATUS_WRITEDROPPED1)
+                    ? (ring.writeIndex() != ring.given() ? ring.catchUp() : ring.nudgeYield())
+                    : kIOReturnIOError;
+                if (!kick) {
+                    last_nudge_ = now;
+                    ++nudges_;
+                    __atomic_fetch_add(&total_nudges_, 1u, __ATOMIC_RELAXED);
+                }
             }
         }
         if (nudges_ < MaxSwitchNudges) {
@@ -291,17 +307,6 @@ bool A740Rings::arrived()
         }
         return false;
     }
-    uint32_t baseLo = 0u, baseHi = 0u;
-    if (io_.read32(io_.cookie, A740_CP_RB_BASE, &baseLo) ||
-        io_.read32(io_.cookie, A740_CP_RB_BASE + 1u, &baseHi)) {
-        const uint64_t checkAt = GpuNow() + GpuNsToAbs(NudgeIntervalNs);
-        if (!alarm_at_ || checkAt < alarm_at_) {
-            alarm_at_ = checkAt;
-            GpuCallEnterDelayed(alarm_, checkAt);
-        }
-        return false;
-    }
-    const uint64_t hwBase = (uint64_t(baseHi) << 32) | baseLo;
     if (hwBase != ring_[next_].ringIova()) {
         /* Switch did not take in hardware (e.g. GX power-collapsed and reset CP_CONTEXT_SWITCH_CNTL
          * while still on current_). Never desync current_ from CP_RB_BASE; clear switching_ so look()

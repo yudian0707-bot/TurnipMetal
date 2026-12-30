@@ -112,6 +112,9 @@ class Machine : public GpuModel {
         else if (reg == A740_CP_RB_BASE) *value = uint32_t(r->buffers_[A740BufferRing + r->loaded_].iova);
         else if (reg == A740_CP_RB_BASE + 1u) *value = uint32_t(r->buffers_[A740BufferRing + r->loaded_].iova >> 32);
         else if (reg == A740_CP_RB_RPTR) *value = r->rings_[r->loaded_].at;
+        else if (reg == A740_CP_RB_WPTR) *value = r->rings_[r->loaded_].wptr;
+        else if (reg == A740_RBBM_STATUS)
+            *value = r->rings_[r->loaded_].at == r->rings_[r->loaded_].wptr ? 0u : 0x80000001u;
         else *value = 0u;
         return r->asleep;
     }

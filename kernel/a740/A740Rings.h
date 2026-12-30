@@ -42,23 +42,28 @@ public:
     void look() override;
 
     IOReturn submit(unsigned ring, uint32_t context, const GpuIb *ibs, unsigned count, uint32_t *seq) override;
-    uint32_t completed(unsigned ring) const override { return ring_[ring].completed(); }
+    uint32_t completed(unsigned ring) const override {
+        return ring_[single_ring_ ? unsigned(Desktop) : ring].completed();
+    }
     A740Ring &operator[](unsigned ring) { return ring_[ring]; }
     unsigned current() const override { return __atomic_load_n(&current_, __ATOMIC_ACQUIRE); }
     void enter(unsigned ring, uint64_t used) override;
     uint64_t used(unsigned ring) const override { return __atomic_load_n(&used_[ring], __ATOMIC_RELAXED); }
     uint32_t submitted() const {
+        if (single_ring_) return ring_[Desktop].lastSubmitted();
         uint32_t all = 0;
         for (const A740Ring &ring : ring_) all += ring.lastSubmitted();
         return all;
     }
     uint32_t retired() const {
+        if (single_ring_) return ring_[Desktop].completed();
         uint32_t all = 0;
         for (const A740Ring &ring : ring_) all += ring.completed();
         return all - __atomic_load_n(&switching_, __ATOMIC_ACQUIRE);
     }
     bool failed() const { return __atomic_load_n(&failed_, __ATOMIC_ACQUIRE); }
     bool switching() const { return __atomic_load_n(&switching_, __ATOMIC_ACQUIRE) != 0u; }
+    bool singleRing() const { return single_ring_; }
     uint32_t nudgeCount() const { return __atomic_load_n(&total_nudges_, __ATOMIC_RELAXED); }
     uint32_t switchRetries() const { return __atomic_load_n(&switch_retries_, __ATOMIC_RELAXED); }
     uint32_t staleStopClears() const { return __atomic_load_n(&stale_stop_clears_, __ATOMIC_RELAXED); }
@@ -78,7 +83,7 @@ private:
     uint64_t record_iova_[Count]{}, smmu_iova_ = 0;
     mutable GpuSpin lock_;
     uint32_t current_ = Desktop, next_ = Desktop, switching_ = 0;
-    bool stopped_ = false, failed_ = false, keepalive_ = false, oob_held_ = false;
+    bool stopped_ = false, failed_ = false, keepalive_ = false, oob_held_ = false, single_ring_ = false;
     uint64_t asked_ = 0, last_nudge_ = 0;
     uint32_t nudges_ = 0, total_nudges_ = 0, switch_retries_ = 0, stale_stop_clears_ = 0;
     uint64_t waiting_ = 0, until_ = 0;

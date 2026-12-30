@@ -37,6 +37,8 @@ struct A740RingIo {
     /* Called when more words are placed in the ring; an error prevents reaching the CP until recovery. */
     IOReturn (*more)(void *);
     void *more_cookie;
+    /* Route all logical scheduler rings onto hardware ring 0 (no CP_CONTEXT_SWITCH_CNTL preemption). */
+    bool single_ring = false;
 };
 
 struct A740RingSwitch {

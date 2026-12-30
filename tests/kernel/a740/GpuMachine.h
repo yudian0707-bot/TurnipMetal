@@ -218,7 +218,7 @@ public:
         }
         const uint64_t ttbr0 = root_ | (uint64_t(Asid) << 48);
         const A740RingIo io = {this, ringWrite, ringRead, barrier, this, gmuWrite,
-                               this, fenceStatus, nullptr, this, oobAcquire, oobRelease, nullptr, nullptr};
+                               this, fenceStatus, nullptr, this, oobAcquire, oobRelease, nullptr, nullptr, false};
         CHECK(!rings.attach(io, buffers_, ttbr0));
 
         const auto *info = static_cast<const uint32_t *>(memory_[A740BufferSmmuInfo].mapping());

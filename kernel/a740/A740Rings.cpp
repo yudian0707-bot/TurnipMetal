@@ -21,6 +21,7 @@ IOReturn A740Rings::attach(const A740RingIo &io, const A740GpuBuffer *buffers, u
         return kIOReturnNoMemory;
     least_ = GpuNsToAbs(AheadNs);
     io_ = io;
+    single_ring_ = io.single_ring;
     io_.more_cookie = this;
     io_.more = [](void *self) {
         A740Rings *const rings = static_cast<A740Rings *>(self);
@@ -120,7 +121,7 @@ void A740Rings::wipe()
 
 IOReturn A740Rings::submit(unsigned on, uint32_t context, const GpuIb *ibs, unsigned count, uint32_t *seq)
 {
-    A740Ring &ring = ring_[on];
+    A740Ring &ring = ring_[single_ring_ ? unsigned(Desktop) : on];
     size_t words = 0;
     const auto packet = [&](uint32_t opcode, uint32_t payload) {
         words_[words++] = a740Pm4Type7(opcode, payload);
@@ -151,7 +152,15 @@ void A740Rings::enter(unsigned ring, uint64_t used)
 void A740Rings::look()
 {
     GpuHeld held(lock_);
-    if (stopped_ || (switching_ && !arrived())) return;
+    if (stopped_) return;
+    if (single_ring_) {
+        if (ring_[Desktop].catchUp()) {
+            stopped_ = true;
+            __atomic_store_n(&failed_, true, __ATOMIC_RELEASE);
+        }
+        return;
+    }
+    if (switching_ && !arrived()) return;
     uint64_t again = 0;
     IOReturn status = ring_[current_].catchUp();
     if (!status) if (const unsigned to = turn(&again); to != current_) status = leave(to);

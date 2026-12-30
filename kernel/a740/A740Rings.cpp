@@ -252,8 +252,14 @@ IOReturn A740Rings::leave(unsigned to)
 bool A740Rings::arrived()
 {
     uint32_t cntl = 0;
-    if (io_.read32(io_.cookie, A740_CP_CONTEXT_SWITCH_CNTL, &cntl))
+    if (io_.read32(io_.cookie, A740_CP_CONTEXT_SWITCH_CNTL, &cntl)) {
+        const uint64_t checkAt = GpuNow() + GpuNsToAbs(NudgeIntervalNs);
+        if (!alarm_at_ || checkAt < alarm_at_) {
+            alarm_at_ = checkAt;
+            GpuCallEnterDelayed(alarm_, checkAt);
+        }
         return false;
+    }
     if (cntl & A740_CP_CONTEXT_SWITCH_CNTL_STOP) {
         const uint64_t now = GpuNow();
         A740Ring &ring = ring_[current_];
@@ -284,6 +290,26 @@ bool A740Rings::arrived()
             }
         }
         return false;
+    }
+    uint32_t baseLo = 0u, baseHi = 0u;
+    if (io_.read32(io_.cookie, A740_CP_RB_BASE, &baseLo) ||
+        io_.read32(io_.cookie, A740_CP_RB_BASE + 1u, &baseHi)) {
+        const uint64_t checkAt = GpuNow() + GpuNsToAbs(NudgeIntervalNs);
+        if (!alarm_at_ || checkAt < alarm_at_) {
+            alarm_at_ = checkAt;
+            GpuCallEnterDelayed(alarm_, checkAt);
+        }
+        return false;
+    }
+    const uint64_t hwBase = (uint64_t(baseHi) << 32) | baseLo;
+    if (hwBase != ring_[next_].ringIova()) {
+        /* Switch did not take in hardware (e.g. GX power-collapsed and reset CP_CONTEXT_SWITCH_CNTL
+         * while still on current_). Never desync current_ from CP_RB_BASE; clear switching_ so look()
+         * retries cleanly from the real hardware ring. */
+        (void)setKeepalive(false);
+        __atomic_store_n(&switching_, 0u, __ATOMIC_RELEASE);
+        if (current_ == Desktop) releaseOob();
+        return true;
     }
     (void)setKeepalive(false);
     const uint64_t now = GpuNow();

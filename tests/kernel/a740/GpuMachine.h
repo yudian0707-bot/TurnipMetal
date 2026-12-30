@@ -107,8 +107,13 @@ class Machine : public GpuModel {
     }
     static int ringRead(void *c, uint32_t reg, uint32_t *value)
     {
-        *value = reg == A740_CP_CONTEXT_SWITCH_CNTL ? self(c)->cntl_ : 0u;
-        return self(c)->asleep;
+        Machine *r = self(c);
+        if (reg == A740_CP_CONTEXT_SWITCH_CNTL) *value = r->cntl_;
+        else if (reg == A740_CP_RB_BASE) *value = uint32_t(r->buffers_[A740BufferRing + r->loaded_].iova);
+        else if (reg == A740_CP_RB_BASE + 1u) *value = uint32_t(r->buffers_[A740BufferRing + r->loaded_].iova >> 32);
+        else if (reg == A740_CP_RB_RPTR) *value = r->rings_[r->loaded_].at;
+        else *value = 0u;
+        return r->asleep;
     }
     static int fenceStatus(void *c, int clear, uint32_t *status)
     {

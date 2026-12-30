@@ -38,6 +38,10 @@ IOReturn A740Ring::poison()
 IOReturn A740Ring::writeFenced(uint32_t reg, uint64_t value, unsigned words, uint32_t dropped)
 {
     ++wptr_.writes;
+    if (io_.fence_status) {
+        uint32_t stale = 0;
+        (void)io_.fence_status(io_.fence_cookie, 1, &stale);
+    }
     for (uint32_t tries = 0;; ++tries) {
         for (unsigned i = 0; i < words; ++i)
             if (io_.write32(io_.cookie, reg + i, uint32_t(value >> (32u * i)))) return poison();

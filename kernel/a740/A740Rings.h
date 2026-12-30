@@ -60,6 +60,8 @@ public:
     bool failed() const { return __atomic_load_n(&failed_, __ATOMIC_ACQUIRE); }
     bool switching() const { return __atomic_load_n(&switching_, __ATOMIC_ACQUIRE) != 0u; }
     uint32_t nudgeCount() const { return __atomic_load_n(&total_nudges_, __ATOMIC_RELAXED); }
+    uint32_t switchRetries() const { return __atomic_load_n(&switch_retries_, __ATOMIC_RELAXED); }
+    uint32_t staleStopClears() const { return __atomic_load_n(&stale_stop_clears_, __ATOMIC_RELAXED); }
     const A740Ring &ringAt(unsigned ring) const { return ring_[ring]; }
     bool oobHeld() const { GpuHeld held(lock_); return oob_held_; }
     bool overdue(uint64_t now) const {
@@ -78,7 +80,7 @@ private:
     uint32_t current_ = Desktop, next_ = Desktop, switching_ = 0;
     bool stopped_ = false, failed_ = false, keepalive_ = false, oob_held_ = false;
     uint64_t asked_ = 0, last_nudge_ = 0;
-    uint32_t nudges_ = 0, total_nudges_ = 0;
+    uint32_t nudges_ = 0, total_nudges_ = 0, switch_retries_ = 0, stale_stop_clears_ = 0;
     uint64_t waiting_ = 0, until_ = 0;
     uint64_t used_[Count]{};
     uint64_t least_ = 0;

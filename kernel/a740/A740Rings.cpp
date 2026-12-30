@@ -227,8 +227,42 @@ IOReturn A740Rings::leave(unsigned to)
     asked_ = last_nudge_ = GpuNow();
     nudges_ = 0u;
     __atomic_store_n(&switching_, 1u, __ATOMIC_RELEASE);
-    status = ring.writeFenced(A740_CP_CONTEXT_SWITCH_CNTL, A740_CP_CONTEXT_SWITCH_CNTL_VALUE, 1,
-                              A740_AHB_FENCE_STATUS_WRITEDROPPED1);
+    /* Write CP_CONTEXT_SWITCH_CNTL=0x341 with a base-aware fenced loop: clear any stale
+     * WRITEDROPPED1 before Try #0, and if a retry sees CP_RB_BASE already moved to next_,
+     * stop immediately instead of re-arming STOP=1 on top of next_. */
+    if (io_.fence_status) {
+        uint32_t stale = 0;
+        (void)io_.fence_status(io_.fence_cookie, 1, &stale);
+    }
+    status = kIOReturnSuccess;
+    for (uint32_t tries = 0;; ++tries) {
+        if (io_.write32(io_.cookie, A740_CP_CONTEXT_SWITCH_CNTL, A740_CP_CONTEXT_SWITCH_CNTL_VALUE)) {
+            status = kIOReturnIOError;
+            break;
+        }
+        if (!io_.fence_status) break;
+        uint32_t fstat = 0;
+        if (io_.barrier(io_.cookie) || io_.fence_status(io_.fence_cookie, 0, &fstat)) {
+            status = kIOReturnIOError;
+            break;
+        }
+        if (!(fstat & A740_AHB_FENCE_STATUS_WRITEDROPPED1)) break;
+        uint32_t bLo = 0, bHi = 0;
+        if (!io_.read32(io_.cookie, A740_CP_RB_BASE, &bLo) &&
+            !io_.read32(io_.cookie, A740_CP_RB_BASE + 1u, &bHi) &&
+            ((uint64_t(bHi) << 32) | bLo) == ring_[to].ringIova()) {
+            /* Hardware already accepted Try #0 and switched CP_RB_BASE to next_. */
+            (void)io_.fence_status(io_.fence_cookie, 1, &fstat);
+            break;
+        }
+        if (tries + 1u >= A740RingWptrRetries) {
+            status = kIOReturnTimeout;
+            break;
+        }
+        (void)io_.fence_status(io_.fence_cookie, 1, &fstat);
+        if (io_.delay_us) io_.delay_us(io_.cookie, A740RingWptrDelayUs);
+        __atomic_fetch_add(&switch_retries_, 1u, __ATOMIC_RELAXED);
+    }
     /* Never call ring.nudgeYield() inline right after writing CP_CONTEXT_SWITCH_CNTL=STOP:
      * emitFramedFence() fires CP_EVENT_WRITE7(IRQ) 9 dwords before CP_CONTEXT_SWITCH_YIELD, so
      * !busy(current_) is already true while SQE is about to hit YIELD and switch CP_RB_BASE to
@@ -259,6 +293,25 @@ bool A740Rings::arrived()
         return false;
     }
     const uint64_t hwBase = (uint64_t(baseHi) << 32) | baseLo;
+    if (cntl & A740_CP_CONTEXT_SWITCH_CNTL_STOP) {
+        const uint64_t now = GpuNow();
+        /* If hardware has already loaded ring_[next_] (CP_RB_BASE == ring_[next_].ringIova())
+         * and STOP=1 is still latched past FirstIdleCheckNs while RBBM is idle (or past 2 ms),
+         * clear the stale STOP=1 on next_ and complete the switch instead of deadlocking sw=1. */
+        if (hwBase == ring_[next_].ringIova()) {
+            const uint64_t elapsed = now > asked_ ? (now - asked_) : 0u;
+            uint32_t rbbm = 0u;
+            const bool hwIdle = !io_.read32(io_.cookie, A740_RBBM_STATUS, &rbbm) && !(rbbm & ~1u);
+            if ((hwIdle && elapsed >= GpuNsToAbs(FirstIdleCheckNs)) ||
+                elapsed >= GpuNsToAbs(NudgeIntervalNs)) {
+                if (!ring_[next_].writeFenced(A740_CP_CONTEXT_SWITCH_CNTL, 0u, 1,
+                                              A740_AHB_FENCE_STATUS_WRITEDROPPED1)) {
+                    __atomic_fetch_add(&stale_stop_clears_, 1u, __ATOMIC_RELAXED);
+                    cntl = 0u;
+                }
+            }
+        }
+    }
     if (cntl & A740_CP_CONTEXT_SWITCH_CNTL_STOP) {
         const uint64_t now = GpuNow();
         A740Ring &ring = ring_[current_];
@@ -299,7 +352,7 @@ bool A740Rings::arrived()
             }
         }
         if (nudges_ < MaxSwitchNudges) {
-            const uint64_t checkAt = now + GpuNsToAbs(NudgeIntervalNs);
+            const uint64_t checkAt = now + GpuNsToAbs(nudges_ == 0u ? FirstIdleCheckNs : NudgeIntervalNs);
             if (!alarm_at_ || checkAt < alarm_at_) {
                 alarm_at_ = checkAt;
                 GpuCallEnterDelayed(alarm_, checkAt);

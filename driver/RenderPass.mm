@@ -307,23 +307,30 @@ void RenderPass::resolvePicked(Recording &recording) const {
     if (samples.stencil) fill(_stencil, samples.stencil, VK_IMAGE_ASPECT_STENCIL_BIT);
 }
 
-// What functions keep in the tiles besides the attachments ends with the pass, as what is in memoryless textures. False without memory for it.
-bool RenderPass::describeTiles(Recording &recording, std::span<PassPart *const> parts) const {
+// What functions keep in the tiles besides the attachments ends with the pass, as what is in memoryless textures. False without memory for it,
+// of which the pass has to find ZEROED so.
+bool RenderPass::describeTiles(Recording &recording, std::span<PassPart *const> parts, adreno::Memory &zeroed) const {
     const auto across = [](uint32_t pixels, uint32_t side) { return (pixels + side - 1) / side; };
     shader::Tiles tiles = {.size = {_tile.width, _tile.height}, .count = {across(_width, _tile.width), across(_height, _tile.height)}};
+    uint32_t colorBytes = 0;
     for (const PassPart *part : parts) {
-        tiles.pixelBytes = std::max(tiles.pixelBytes, (part->pixelBytes + 3) & ~3u);
+        tiles.pixelBytes = std::max<uint32_t>(tiles.pixelBytes, ((part->sampleBytes + 3) & ~3u) * _samples);
         tiles.tileBytes = std::max(tiles.tileBytes, (part->tileBytes + 15) & ~15u);
+        colorBytes = std::max(colorBytes, part->colorBytes);
     }
-    const uint64_t count = uint64_t(tiles.count[0]) * tiles.count[1], pixels = (count * _tile.width * _tile.height * tiles.pixelBytes + 15) & ~15ull;
-    if (const uint64_t bytes = pixels + count * tiles.tileBytes) {
+    const uint64_t count = uint64_t(tiles.count[0]) * tiles.count[1] * _layers, pixels = count * _tile.width * _tile.height;
+    const uint64_t imageblocks = (pixels * tiles.pixelBytes + 15) & ~15ull, written = colorBytes ? pixels * shader::colorsWrittenBytes(_samples) : 0;
+    if (const uint64_t bytes = imageblocks + count * tiles.tileBytes + written + pixels * colorBytes) {
         AdrenoMemory *memory = [recording.device takeMemoryless:{bytes, 64}];
         if (!memory || !adreno::givePages(recording.device->_gpu, memory->_allocation)) return false;
-        recording.hazards.access(memory, 0, bit(UnitFragment) | bit(UnitCompute));
+        recording.hazards.access(memory, 0, bit(UnitFragment) | bit(UnitCompute) | bit(UnitTransfer));
         recording.upkeep.retain(memory);
         [recording.device giveMemoryless:memory];
         tiles.imageblocks = memory->_allocation.address;
-        tiles.threadgroupMemory = tiles.imageblocks + pixels;
+        tiles.threadgroupMemory = tiles.imageblocks + imageblocks;
+        tiles.colorsWritten = tiles.threadgroupMemory + count * tiles.tileBytes;
+        tiles.colors = tiles.colorsWritten + written;
+        zeroed = {tiles.colorsWritten, written};
     }
     for (const PassPart *part : parts)
         if (part->tiles.address) memcpy(part->tiles.contents, &tiles, sizeof tiles);
@@ -380,8 +387,15 @@ void RenderPass::record(Recording &recording, std::span<PassPart *const> parts) 
             recording.upkeep.retain(one.resolveTexture);
             hazards.access(one.resolveTexture->_memory, 0, bit(UnitAttachment));
         });
-        if (!tiles.empty() && !describeTiles(recording, parts)) return recording.failWithoutMemoryFor(@"imageblocks and threadgroup memory");
+        adreno::Memory zeroed = {};
+        if (!tiles.empty() && !describeTiles(recording, parts, zeroed)) return recording.failWithoutMemoryFor(@"imageblocks and threadgroup memory");
         recording.recordBarrier();
+        if (zeroed.bytes) {
+            adreno::fill(commands, zeroed, 0);
+            Barrier filled;
+            filled.add(bit(UnitTransfer), bit(UnitCompute));
+            ::record(commands, filled);
+        }
         for (PassPart *part : parts) runMeshes(recording, part->meshes);
 
         VkRenderingAttachmentInfo colors[8];

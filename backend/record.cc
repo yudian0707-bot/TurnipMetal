@@ -64,6 +64,22 @@ void dispatchTiles(VkCommandBuffer commands, uint64_t tiles, const uint32_t (&th
     TU_CALLX(cmd->device, tu_dispatch_pass_blocks)(cmd, &info);
 }
 
+void drawBehindTiles(VkCommandBuffer commands, VkPipeline pipeline, VkExtent3D pass) {
+    tu_cmd_buffer *cmd = tu_cmd_buffer_from_handle(commands);
+    vk_vertex_input_state vertices = cmd->state.vi;
+    vk_sample_locations_state positions = cmd->state.sl;
+    vk_dynamic_graphics_state set = cmd->vk.dynamic_graphics_state;
+    set.vi = &vertices;
+    set.ms.sample_locations = &positions;
+    vkCmdBindPipeline(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+    const VkViewport whole = {.width = float(pass.width), .height = float(pass.height), .maxDepth = 1};
+    vkCmdSetViewport(commands, 0, 1, &whole);
+    tu_cs_emit_regs(&cmd->draw_cs, A6XX_RB_SAMPLE_COUNTER_CNTL(.disable = true));
+    vkCmdDraw(commands, 3, pass.depth, 0, 0);
+    tu_cs_emit_regs(&cmd->draw_cs, A6XX_RB_SAMPLE_COUNTER_CNTL(.disable = false));
+    vk_dynamic_graphics_state_copy(&cmd->vk.dynamic_graphics_state, &set);
+}
+
 // ---- commands on memory by its address
 
 void bindVertexBuffers(VkCommandBuffer commands, uint32_t first, std::span<const Memory> memory, const VkDeviceSize *strides) {

@@ -28,7 +28,7 @@ void Translator::dispatch(llvm::ArrayRef<const llvm::Function *> functions, nir_
 Value Translator::callThroughTable(const llvm::CallInst &c) {
     std::vector<const llvm::Function *> callable;
     for (auto *f : entry.linked)
-        if (f->getFunctionType() == c.getFunctionType()) callable.push_back(f);
+        if (sameShape(f->getFunctionType(), c.getFunctionType())) callable.push_back(f);
     // What nothing can be called from, for want of a function or of the depth that the pipeline allows, is not reached.
     if (callable.empty()) return zero(c.getType());
     if (throughTables > key.deeperCalls) {
@@ -36,7 +36,9 @@ Value Translator::callThroughTable(const llvm::CallInst &c) {
         return zero(c.getType());
     }
     std::vector<Value> arguments;
-    for (auto &a : c.args()) arguments.push_back(get(a));
+    const unsigned fixed = c.getFunctionType()->getNumParams();
+    for (unsigned i = 0; i < fixed; ++i) arguments.push_back(get(c.getArgOperand(i)));
+    if (c.getFunctionType()->isVarArg()) arguments.push_back(variableArguments(c, fixed));
     Leaves result;
     if (!c.getType()->isVoidTy()) addLeaves(c.getType(), false, result);
     unsigned at = 0;

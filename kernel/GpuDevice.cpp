@@ -135,7 +135,7 @@ void GpuDevice::dropViewLocked(GpuView *view)
 void GpuDevice::dropHandleLocked(GpuConnection *c,GpuHandleEntry &e)
 {
     const GpuHandleEntry::Kind kind=e.kind;
-    if(kind==GpuHandleEntry::Buffer) {e.buffer->closed=true;whenIdleLocked(e.buffer);}
+    if(kind==GpuHandleEntry::Buffer) {e.buffer->closed=true;whenIdleLocked(e.buffer,c->last);}
     if(kind==GpuHandleEntry::Surface)--e.surface->handles;
     if(kind==GpuHandleEntry::Queue || kind==GpuHandleEntry::Event) {
         GpuTimeline *t=e.timeline;
@@ -309,7 +309,7 @@ IOReturn GpuDevice::resolveLocked(GpuConnection *c,GpuJob *job,const GpuSubmit &
         } else {
             job->surface()[request.surfaces-++reads]=e->surface;
         }
-        ++e->surface->jobs;
+        useLocked(e->surface);
     }
     return pointsLocked(c,job,at)?kIOReturnSuccess:kIOReturnBadArgument;
 }
@@ -330,7 +330,10 @@ IOReturn GpuDevice::resolveLocked(GpuConnection *c,GpuJob *job,const GpuBind &re
         end=r.page+r.pages;
     }
     job->sparse=sparse->buffer;
-    if(memory) {job->memory=memory->buffer;job->memory->kept=true;}
+    if(memory) {
+        job->memory=memory->buffer;job->memory->kept=true;
+        job->memory->since=0;                          /* an older job may know the sparse buffer's addresses */
+    }
     return kIOReturnSuccess;
 }
 /* The jobs to be marked. */
@@ -420,9 +423,7 @@ void GpuDevice::letGoLocked(GpuJob *job)
     if(!job->lined) {
         for(unsigned i=0;i<job->writes;++i)if(GpuSurface *s=job->surface()[i])--s->held_writes;
     }
-    for(unsigned i=0;i<job->surfaces;++i)if(GpuSurface *s=job->surface()[i]) {
-        if(!--s->jobs)s->idle_since=ticks_;
-    }
+    for(unsigned i=0;i<job->surfaces;++i)if(GpuSurface *s=job->surface()[i])leaveLocked(s);
     for(unsigned i=0;i<unsigned(job->waits)+job->signals;++i)if(GpuTimeline *t=job->wait()[i].timeline)t->release();
     if(job->queue)job->queue->release();
 }
@@ -511,6 +512,7 @@ void GpuDevice::drive()
 void GpuDevice::retireLocked(GpuJob *job)
 {
     GpuConnection *c=job->owner;
+    while(job->idle)whenIdleLocked(job->idle,job->earlier);
     if(job->earlier)job->earlier->later=job->later;else c->first=job->later;
     if(job->later)job->later->earlier=job->earlier;else c->last=job->earlier;
     --c->unfinished;
@@ -648,6 +650,6 @@ size_t GpuDevice::describe(char *out,size_t size)
     for(const GpuConnection *c=connections_;c;c=c->next)
         line("%s[%d]%s %llu MiB, jobs %llu unfinished %llu\n",c->name,c->pid,c->closed?" closed":"",
             static_cast<unsigned long long>(c->bytes>>20),static_cast<unsigned long long>(c->submitted),
-            static_cast<unsigned long long>(c->submitted-doneUpTo(c)));
+            static_cast<unsigned long long>(c->unfinished));
     return used;
 }

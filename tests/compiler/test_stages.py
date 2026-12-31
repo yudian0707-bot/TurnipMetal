@@ -51,10 +51,11 @@ define {returns} @shade({", ".join(p for p, _ in inputs)}) {{
 '''
 
 
-def machine_code(source):
-    """What the compiler for the GPU says of a kernel, the machine code last."""
-    return subprocess.run([sys.executable, '-c', 'import air, lab, sys; lab.compile(air.assemble(sys.stdin.read()), lab.COMPUTE)'], input=source, text=True,
-                          env={**os.environ, 'IR3_SHADER_DEBUG': 'cs'}, cwd=Path(__file__).parent, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, check=True).stdout
+def machine_code(source, stage='COMPUTE'):
+    """What the compiler for the GPU says of a function, the machine code last."""
+    return subprocess.run([sys.executable, '-c', f'import air, lab, sys; lab.compile(air.assemble(sys.stdin.read()), lab.{stage})'], input=source, text=True,
+                          env={**os.environ, 'IR3_SHADER_DEBUG': {'COMPUTE': 'cs', 'FRAGMENT': 'fs'}[stage]}, cwd=Path(__file__).parent, stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, check=True).stdout
 
 
 def varying(n, location):
@@ -62,12 +63,15 @@ def varying(n, location):
 
 
 class Target:
-    def __init__(self, heap, clear=(0.0,) * 4):
-        self.slot = heap.texture(1, RGBA32F, 16, SIZE, SIZE)
-        lab.upload(self.slot, struct.pack('<4f', *clear) * SIZE * SIZE)
+    def __init__(self, heap, clear=(0.0,) * 4, layers=1, samples=1, form=(RGBA32F, 16)):
+        """FORM: a format and the bytes of its texel. CLEAR is for four floats of one sample."""
+        self.slot, self.layers, self.samples = heap.texture(1 if layers == 1 else 5, *form, SIZE, SIZE, layers=layers, samples=samples), layers, samples
+        self.form = form[0]
+        if samples > 1 or form != (RGBA32F, 16): return
+        for layer in range(layers): lab.upload(self.slot, struct.pack('<4f', *clear) * SIZE * SIZE, layer=layer)
 
-    def pixels(self):
-        data = lab.download(self.slot, SIZE * SIZE * 16)
+    def pixels(self, layer=0):
+        data = lab.download(self.slot, SIZE * SIZE * 16, layer=layer)
         return [struct.unpack_from('<4f', data, 16 * n) for n in range(SIZE * SIZE)]
 
 
@@ -77,12 +81,12 @@ def draw(vertex, shade, targets, vertices=3, instances=1, tessellation=(0, 0, 0,
     heap = lab.Heap()
     heap.next = max(t.slot for t in targets) + 2
     commanded = pushed is not None
-    shade_nir, shade_header = lab.compile(air.assemble(shade), lab.FRAGMENT, color_codes=color_codes, takes_commands=commanded)
+    shade_nir, shade_header = lab.compile(air.assemble(shade), lab.FRAGMENT, samples=targets[0].samples, color_codes=color_codes, takes_commands=commanded)
     vertex_nir, vertex_header = lab.compile(air.assemble(vertex), lab.VERTEX, tessellation=tessellation, varyings=shade_header.varyings,
                                             takes_commands=commanded)
     records = [lab.record(vertex_header, heap, buffers, factors=factors)[0],
                lab.record(shade_header, heap, buffers, positions=positions, tiles=tiles, threadgroup=threadgroup)[0]]
-    d = lab.Draw(vertices=vertices, instances=instances, topology=3, width=SIZE, height=SIZE, layers=1, samples=1, depth=depth, depthCompare=depth_compare)
+    d = lab.Draw(vertices=vertices, instances=instances, topology=3, width=SIZE, height=SIZE, layers=targets[0].layers, samples=targets[0].samples, depth=depth, depthCompare=depth_compare)
     for i in range(8):
         d.colours[i] = targets[i].slot if i < len(targets) else -1
     d.constants[0], d.constants[1] = records[0].address, records[1].address
@@ -274,6 +278,34 @@ class DepthTests(unittest.TestCase):
             never = 0
             draw(corners(), shade.replace('}}}', '}}, !"early_fragment_tests"}') if early else shade, [target], buffers={0: memory.address}, depth=depth, depth_compare=never)
             self.assertEqual(1 - early, memory.bytes()[0])
+
+    def test_coverage_behind_the_tests(self):
+        """In front of the second triangle lies one that covers some samples of the pixels along its edge. Where the software driver clips
+        a triangle, it draws two."""
+        def triangle(z, corner='3.0'):
+            body = f'%q = insertelement <4 x float> %p, float {z}, i32 2\n%r1 = insertvalue <{{ <4 x float> }}> %r0, <4 x float> %q, 0\nret <{{ <4 x float> }}> %r1'
+            return VERTEX.replace('3.0', corner).format(types='<4 x float>', parameters='', body=body, outputs='')
+        def masks(vertex, compare, how=''):
+            memory = lab.Buffer(bytes(4 * SIZE * SIZE))
+            shade = fragment(f'''%at = fptoui <4 x float> %position to <4 x i32>
+%x = extractelement <4 x i32> %at, i32 0
+%y = extractelement <4 x i32> %at, i32 1
+%row = mul i32 %y, {SIZE}
+%n = add i32 %row, %x
+%to = getelementptr i32, ptr addrspace(1) %b, i32 %n
+%was = call i32 @air.atomic.global.or.u.i32(ptr addrspace(1) %to, i32 %mask, i32 0, i32 2, i1 true)
+ret <4 x float> zeroinitializer''', [('<4 x float> %position', '!"air.position"'), ('i32 %mask', '!"air.sample_mask_in"' + how),
+                                     ('ptr addrspace(1) %b', '!"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write"')],
+                             declarations='declare i32 @air.atomic.global.or.u.i32(ptr addrspace(1), i32, i32, i32, i1)')
+            draw(vertex, shade.replace('}}}', '}}, !"early_fragment_tests"}'), [target], buffers={0: memory.address}, depth=depth, depth_compare=compare)
+            return struct.unpack(f'<{SIZE * SIZE}I', memory.bytes())
+        heap = lab.Heap()
+        target, depth = Target(heap, samples=4), heap.texture(1, D32F, 4, SIZE, SIZE, samples=4)
+        less, always = 1, 7
+        self.assertEqual({15}, set(masks(triangle('1.0'), always)))
+        front = masks(triangle('0.25', '0.75'), always)
+        self.assertTrue(set(front) - {0, 15})
+        self.assertEqual([15 & ~mask for mask in front], list(masks(triangle('0.5'), less, ', !"air.post_depth_coverage"')))
 
 
 class Attachments(unittest.TestCase):
@@ -522,10 +554,14 @@ declare void @air.write_texture_2d.u.v4i64(ptr addrspace(1), <2 x i32>, <4 x i64
                  f'{flat}(ptr addrspace(1) %t, ptr addrspace(2) {{0}}, <2 x i32> %at, <2 x i32> zeroinitializer, i32 1, i32 0)',
                  f'{faces}(ptr addrspace(1) %u, ptr addrspace(2) {{0}}, <2 x i32> %at, i32 3, i32 0, i32 0)']
 
+        places = [(x, y) for y in range(-1, 5) for x in range(-3, 7)]
+
         def compiled(modes, sampler='@s'):
-            body = """%x = sub i32 %i, 3
+            body = """%col = urem i32 %i, 10
+%row = udiv i32 %i, 10
+%x = sub i32 %col, 3
+%y = sub i32 %row, 1
 %at0 = insertelement <2 x i32> undef, i32 %x, i32 0
-%y = and i32 %x, 1
 %at = insertelement <2 x i32> %at0, i32 %y, i32 1
 %none = call ptr addrspace(2) @air.get_read_sampler()
 """ + '\n'.join(f'%t{n} = call {read} {call.format(sampler)}\n%v{n} = extractvalue {read} %t{n}, 0\n%r{n} = extractelement <4 x float> %v{n}, i32 0' for n, call in enumerate(calls))
@@ -541,22 +577,22 @@ declare {read} {faces}(ptr addrspace(1), ptr addrspace(2), <2 x i32>, i32, i32, 
 
         def run(modes, sampler='@s'):
             nir, header = compiled(modes, sampler)
-            out = [lab.Buffer(bytes(40)) for _ in calls]
-            lab.dispatch(nir, header, lab.record(header, heap, {n: o.address for n, o in enumerate(out)}, {0: pyramid, 1: cube}), (1, 1, 1), (10, 1, 1))
+            out = [lab.Buffer(bytes(4 * len(places))) for _ in calls]
+            lab.dispatch(nir, header, lab.record(header, heap, {n: o.address for n, o in enumerate(out)}, {0: pyramid, 1: cube}), (1, 1, 1), (len(places), 1, 1))
             return [air.unpack('float', o.bytes()) for o in out]
 
         def expected(x_clamps, y_clamps):
             def texel(size, first, x, y):
                 x, y = min(max(x, 0), size - 1) if x_clamps else x, min(max(y, 0), size - 1) if y_clamps else y
                 return first + y * size + x + 1 if 0 <= x < size and 0 <= y < size else 0
-            places = [(x, x & 1) for x in range(-3, 7)]
             return [[texel(4, 0, x + 1, y - 1) for x, y in places], [texel(2, 100, x, y) for x, y in places], [texel(4, 300, x, y) for x, y in places]]
 
         zero, edge, repeat = 0, 1, 2
         self.assertEqual(expected(True, True), run(edge | edge << 3))
         self.assertEqual(expected(True, False), run(edge | zero << 3))
         self.assertEqual(expected(True, True), run(0, '%given'))
-        self.assertEqual(expected(False, False)[:2], run(0, '%none')[:2])
+        self.assertEqual(expected(False, False), run(zero | zero << 3))
+        self.assertEqual(expected(False, False), run(0, '%none'))
         with self.assertRaisesRegex(lab.Refused, 'another address mode'):
             compiled(repeat | repeat << 3)
 
@@ -1098,6 +1134,7 @@ class Patches(unittest.TestCase):
         self.assertEqual([1, 3, 5], [self.segments(quad(n), ODD) for n in (1, 2.5, 5)])
         self.assertEqual([2, 4, 6], [self.segments(quad(n), EVEN) for n in (1, 2.5, 5.5)])
         self.assertEqual(4, self.segments(quad(8), scale=0.5))
+        self.assertEqual(4, self.segments(quad(4), POW2, scale=1.000244140625))  # The scale rounds to 1 in half precision.
         self.assertEqual(6, self.segments(quad(8), most=6.0))
 
     def test_each_edge_has_its_own_factor(self):
@@ -1331,6 +1368,105 @@ ret %struct.pair %r }"""
         with self.assertRaisesRegex(lab.Refused, 'both'):
             self.run_with(self.TABLE + library.replace('WHAT', 'i32'), main=main)
 
+    def test_shapes_that_differ_do_not_match(self):
+        """Neither in what a library exports nor among what a table may lead to, where inlining such a function would reach @nowhere."""
+        exported = air.kernel('%s = call %pair @both(i32 %i)\n%r0 = extractvalue %pair %s, 0', [], ['i32'], '%pair = type { i32, WHAT }\ndeclare %pair @both(i32)')
+        library = '%pair = type { i32, WHAT }\ndefine %pair @both(i32 %x) { ret %pair zeroinitializer }'
+        called = air.kernel('%r0 = call i32 @apply(ptr @other, i32 7)', [], ['i32'], """%pair = type { i32, WHAT }
+declare i32 @apply(ptr, i32)
+declare void @nowhere()
+define %pair @other(i32 %x) {
+call void @nowhere()
+ret %pair zeroinitializer }""")
+        caller = """%pair = type { i32, WHAT }
+define i32 @apply(ptr %f, i32 %x) {
+%p = call %pair %f(i32 %x)
+%r = extractvalue %pair %p, 0
+ret i32 %r }"""
+        for one, other in [('[2 x i32]', '[3 x i32]'), ('<2 x i32>', '<4 x i32>'), ('{ i8, i32 }', '<{ i8, i32 }>'), ('ptr', 'ptr addrspace(1)')]:
+            with self.subTest(one=one, other=other):
+                with self.assertRaisesRegex(lab.Refused, 'another both'):
+                    self.run_with(library.replace('WHAT', other), main=exported.replace('WHAT', one))
+                self.assertEqual([0, 0], self.run_with(caller.replace('WHAT', other), main=called.replace('WHAT', one)))
+        with self.assertRaisesRegex(lab.Refused, 'another shared'):
+            self.run_with(self.TABLE + 'define i32 @shared(i32 %x, ...) { ret i32 %x }')
+
+    def test_libraries_pass_structures_to_each_other(self):
+        """Each module has its own pair type, and @both the one of the kernel, which declares it."""
+        pair = '%pair = type { i32, i32 }\n'
+        main = air.kernel('%s = call %pair @both(i32 %i)\n%a = extractvalue %pair %s, 1\n%b = call i32 @twice(i32 %i)\n%r0 = add i32 %a, %b', [], ['i32'],
+                          pair + 'declare %pair @both(i32)\ndeclare i32 @twice(i32)')
+        first = pair + '''define %pair @both(i32 %x) {
+%y = add i32 %x, 5
+%r = insertvalue %pair undef, i32 %y, 1
+ret %pair %r }'''
+        second = pair + '''declare %pair @both(i32)
+define i32 @twice(i32 %x) {
+%s = call %pair @both(i32 %x)
+%y = extractvalue %pair %s, 1
+%r = mul i32 %y, 2
+ret i32 %r }'''
+        self.assertEqual([15, 18], self.run_with(first, second, main=main))
+
+    def test_a_library_calls_a_callback_returning_a_structure(self):
+        """The library has its own pair type. Inlining the packed alternative would reach @nowhere."""
+        main = air.kernel('%r0 = call i32 @apply(ptr @set_second, i32 %i)', [], ['i32'], """%pair = type { i32, i32 }
+declare i32 @apply(ptr, i32)
+define %pair @set_second(%pair %p, i32 %x) {
+%r = insertvalue %pair %p, i32 %x, 1
+ret %pair %r }
+declare void @nowhere()
+define <{ i32, i32 }> @packed(%pair %p, i32 %x) {
+call void @nowhere()
+ret <{ i32, i32 }> zeroinitializer }
+!air.visible = !{!1}
+!1 = !{ptr @packed}""")
+        library = """%pair = type { i32, i32 }
+define i32 @apply(ptr %f, i32 %x) {
+%p = call %pair %f(%pair { i32 42, i32 0 }, i32 %x)
+%a = extractvalue %pair %p, 0
+%b = extractvalue %pair %p, 1
+%r = sub i32 %a, %b
+ret i32 %r }"""
+        self.assertEqual([42, 41], self.run_with(library, main=main))
+
+    def test_a_variadic_callback_without_extra_arguments(self):
+        main = air.kernel('%r0 = call i32 @apply(ptr @add, i32 %i)', [], ['i32'], """%box = type { i32 }
+declare i32 @apply(ptr, i32)
+define i32 @add(%box %b, i32 %x, ...) {
+%base = extractvalue %box %b, 0
+%r = add i32 %base, %x
+ret i32 %r }""")
+        library = """%box = type { i32 }
+define i32 @apply(ptr %f, i32 %x) {
+%r = call i32 (%box, i32, ...) %f(%box { i32 42 }, i32 %x)
+ret i32 %r }"""
+        self.assertEqual([42, 43], self.run_with(library, main=main))
+
+    def test_a_variadic_callback_reads_its_extra_arguments(self):
+        main = air.kernel('%r0 = call i32 @apply(ptr @adjust, i32 %i)', [], ['i32'], """%box = type { i32 }
+declare i32 @apply(ptr, i32)
+declare void @llvm.va_start.p0(ptr)
+declare void @llvm.va_end.p0(ptr)
+define i32 @adjust(%box %b, ...) {
+%base = extractvalue %box %b, 0
+%list = alloca ptr
+call void @llvm.va_start.p0(ptr %list)
+%first = load ptr, ptr %list
+%wide = load i64, ptr %first
+%a = trunc i64 %wide to i32
+%second = getelementptr i64, ptr %first, i64 1
+%x = load i32, ptr %second
+call void @llvm.va_end.p0(ptr %list)
+%sum = add i32 %base, %a
+%r = sub i32 %sum, %x
+ret i32 %r }""")
+        library = """%box = type { i32 }
+define i32 @apply(ptr %f, i32 %x) {
+%r = call i32 (%box, ...) %f(%box { i32 42 }, i64 5, i32 %x)
+ret i32 %r }"""
+        self.assertEqual([47, 46], self.run_with(library, main=main))
+
     def test_program_scope_values_are_made_first(self):
         library = self.TABLE + """@made = internal addrspace(2) global i32 0
 define internal void @make() { store i32 44, ptr addrspace(2) @made
@@ -1367,6 +1503,47 @@ ret i32 %r }}"""
     def test_what_no_library_has_is_refused_by_name(self):
         with self.assertRaisesRegex(lab.Refused, 'shared'):
             self.run_with(self.TABLE)
+
+    def test_a_global_brings_its_constructor_and_its_imports(self):
+        main = air.kernel('%r0 = load i32, ptr addrspace(2) @made', [], ['i32'], '@made = external addrspace(2) constant i32')
+        library = """@made = addrspace(2) global i32 0
+@answer = addrspace(2) constant i32 44
+declare i32 @init()
+define internal void @make() {
+%v = call i32 @init()
+store i32 %v, ptr addrspace(2) @made
+ret void }
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @make, ptr null }]"""
+        other = """@answer = external addrspace(2) constant i32
+define i32 @init() { %v = load i32, ptr addrspace(2) @answer
+ret i32 %v }"""
+        self.assertEqual([44, 44], self.run_with(library, other, main=main))
+
+    def test_a_function_and_the_kernel_share_the_selected_global(self):
+        main = air.kernel("""%a = call i32 @read()
+%b = load i32, ptr addrspace(2) @made
+%r0 = add i32 %a, %b""", [], ['i32'], """declare i32 @read()
+@made = external addrspace(2) constant i32""")
+        library = """@made = addrspace(2) global i32 0
+define internal void @make() { store i32 44, ptr addrspace(2) @made
+ret void }
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @make, ptr null }]
+define i32 @read() { %v = load i32, ptr addrspace(2) @made
+ret i32 %v }"""
+        other = '@made = addrspace(2) constant i32 7'
+        self.assertEqual([88, 88], self.run_with(library, other, main=main))
+        self.assertEqual([51, 51], self.run_with(other, library, main=main))
+
+    def test_functions_of_two_libraries_share_a_global(self):
+        """The kernel does not declare it, and calls the function that imports it before the one that comes with it."""
+        main = air.kernel('%a = call i32 @import()\n%b = call i32 @own()\n%r0 = add i32 %a, %b', [], ['i32'], 'declare i32 @import()\ndeclare i32 @own()')
+        body = ' { %v = load i32, ptr addrspace(2) @made\nret i32 %v }\n'
+        exports = '@made = addrspace(2) global i32 0\ndefine i32 @own()' + body + """define internal void @make() { store i32 44, ptr addrspace(2) @made
+ret void }
+@llvm.global_ctors = appending global [1 x { i32, ptr, ptr }] [{ i32, ptr, ptr } { i32 65535, ptr @make, ptr null }]"""
+        imports = '@made = external addrspace(2) global i32\ndefine i32 @import()' + body
+        for libraries in [(exports, imports), (imports, exports)]:
+            self.assertEqual([88, 88], self.run_with(*libraries, main=main))
 
 
 if __name__ == '__main__':

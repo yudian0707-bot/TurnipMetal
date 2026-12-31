@@ -13,6 +13,7 @@ typedef uint32_t mach_port_t, io_service_t, io_connect_t, task_port_t;
 enum { KERN_SUCCESS = 0, MACH_PORT_NULL = 0 };
 #define kIOReturnBadArgument ((kern_return_t) 0xe00002c2)
 #define kIOReturnNoMemory ((kern_return_t) 0xe00002bd)
+#define kIOReturnNoResources ((kern_return_t) 0xe00002be)
 #define kIOReturnAborted ((kern_return_t) 0xe00002eb)
 #define kIOReturnTimeout ((kern_return_t) 0xe00002d6)
 #define kIOReturnBadMessageID ((kern_return_t) 0xe00002d9)

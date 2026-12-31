@@ -12,6 +12,7 @@ struct GpuJob {
     GpuConnection *owner=nullptr;
     GpuJob *earlier=nullptr,*later=nullptr;            /* its connection's unfinished jobs */
     uint64_t serial=0;                                 /* its place among its connection's jobs */
+    GpuBuffer *idle=nullptr;                           /* what its connection let go of and the GPU may use until this job is done */
     GpuTimeline *queue=nullptr;
     uint64_t value=0;                                  /* the queue's value once it is done */
     uint32_t context=0,seq=0;                          /* the GPU state it runs in; the ring's number for it */

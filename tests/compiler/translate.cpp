@@ -14,6 +14,7 @@
 #include "util/blob.h"
 
 bool tu_nir_lower_ray_queries(nir_shader *);
+extern "C" bool ir3_nir_opt_batch_tex(nir_shader *);
 
 // Consumes the shaders.
 static int64_t write(const std::vector<nir_shader *> &shaders, void *nir, size_t capacity) {
@@ -46,6 +47,31 @@ extern "C" __attribute__((visibility("default"))) int64_t meshStep(bool draws, v
     return write({b.shader}, nir, capacity);
 }
 
+// A fragment function's NIR in the form that ir3_nir_opt_batch_tex() gets, and with BATCH behind it.
+extern "C" __attribute__((visibility("default"))) int64_t batchTextures(bool batch, const void *function, void *nir, size_t capacity) {
+    static compiler::CodeGenerator generator;
+    uint64_t length;
+    memcpy(&length, function, sizeof length);
+    blob_reader bytes;
+    blob_reader_init(&bytes, static_cast<const uint8_t *>(function) + sizeof length, length);
+    nir_shader *s = nir_deserialize(nullptr, generator.options(), &bytes);
+    bool progress = true;
+    while (progress) {
+        progress = false;
+        NIR_PASS(progress, s, nir_lower_vars_to_ssa);
+        NIR_PASS(progress, s, nir_lower_alu_to_scalar, nullptr, nullptr);
+        NIR_PASS(progress, s, nir_opt_copy_prop);
+        NIR_PASS(progress, s, nir_opt_constant_folding);
+        NIR_PASS(progress, s, nir_opt_cse);
+        NIR_PASS(progress, s, nir_opt_dce);
+        NIR_PASS(progress, s, nir_opt_dead_cf);
+    }
+    NIR_PASS(_, s, nir_opt_non_uniform_access);
+    if (batch) NIR_PASS(_, s, ir3_nir_opt_batch_tex);
+    nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
+    return write({s}, nir, capacity);
+}
+
 // Returns the NIR's size, or -1 with a sentence in error.
 extern "C" __attribute__((visibility("default"))) int64_t translate(const void *bitcode, size_t size, const void *libraries, size_t libraryBytes, const shader::CompileKey *key, shader::CompiledStage *stage, void *nir, size_t capacity, char error[512]) try {
     static compiler::CodeGenerator generator;
@@ -62,7 +88,7 @@ extern "C" __attribute__((visibility("default"))) int64_t translate(const void *
     compiler::Translator translator(entry, *module, *key, generator.options());
     translator.stage.threadgroupBytes = stage->threadgroupBytes;
     auto result = translator.run();
-    if (result.vertices) result.stages.push_back(result.vertices);
+    result.stages.insert(result.stages.end(), result.drawing.begin(), result.drawing.end());
     for (auto *s : result.stages) {
         nir_shader_gather_info(s, nir_shader_get_entrypoint(s));
         if (!s->info.ray_queries) continue;

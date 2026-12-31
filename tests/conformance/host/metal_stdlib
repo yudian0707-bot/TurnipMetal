@@ -76,7 +76,7 @@ UNARY(simd_prefix_exclusive_sum) UNARY(simd_prefix_inclusive_sum) UNARY(simd_pre
 UNARY(simd_and) UNARY(simd_or) UNARY(simd_xor) UNARY(simd_broadcast_first)
 UNARY(quad_sum) UNARY(quad_broadcast_first)
 UNARY(quad_prefix_exclusive_sum) UNARY(quad_prefix_inclusive_sum) UNARY(quad_prefix_exclusive_product) UNARY(quad_prefix_inclusive_product)
-BINARY(min) BINARY(max) BINARY(mulhi) BINARY(addsat) BINARY(subsat) BINARY(hadd) BINARY(rhadd) BINARY(rotate) BINARY(pow) BINARY(atan2)
+BINARY(min) BINARY(max) BINARY(mulhi) BINARY(addsat) BINARY(subsat) BINARY(hadd) BINARY(rhadd) BINARY(rotate) BINARY(pow) BINARY(atan2) BINARY(nextafter)
 BINARY(copysign) BINARY(fmin) BINARY(fmax)
 TERNARY(clamp) TERNARY(fma) TERNARY(smoothstep)
 template <class T> std::make_unsigned_t<T> absdiff(T, T);
@@ -176,6 +176,7 @@ template <class T> struct sparse_color {
 };
 struct imageblock_layout_implicit {};
 struct imageblock_layout_explicit {};
+enum class imageblock_data_rate { color, sample };
 template <class E, class Layout> struct imageblock_slice {};
 template <class T, access a = access::sample> struct texture1d : image {
     vec<T, 4> read(uint, uint = 0) const requires readable<a>;
@@ -228,6 +229,10 @@ template <class T, access a = access::sample> struct texturecube_array : image {
 };
 template <class T, access a = access::read> struct texture2d_ms : image {
     vec<T, 4> read(uint2, uint) const;
+    uint get_num_samples() const;
+};
+template <class T, access a = access::read> struct texture2d_ms_array : image {
+    vec<T, 4> read(uint2, uint, uint) const;
     uint get_num_samples() const;
 };
 template <class T, access a = access::sample> struct depth2d : image {
@@ -321,9 +326,14 @@ struct mesh_grid_properties { void set_threadgroups_per_grid(uint3); };
 template <class T, class Layout> struct imageblock {
     ushort get_width() const;
     ushort get_height() const;
+    ushort get_num_samples() const;
     T read(ushort2) const requires std::is_same_v<Layout, imageblock_layout_implicit>;
+    T read(ushort2, ushort, imageblock_data_rate) const requires std::is_same_v<Layout, imageblock_layout_implicit>;
     void write(T, ushort2) requires std::is_same_v<Layout, imageblock_layout_implicit>;
+    void write(T, ushort2, ushort) requires std::is_same_v<Layout, imageblock_layout_implicit>;
+    void write(T, ushort2, ushort, imageblock_data_rate) requires std::is_same_v<Layout, imageblock_layout_implicit>;
     T *data(ushort2) const requires std::is_same_v<Layout, imageblock_layout_explicit>;
+    T *data(ushort2, ushort, imageblock_data_rate) const requires std::is_same_v<Layout, imageblock_layout_explicit>;
     template <class E> imageblock_slice<E, Layout> slice(const E &) const;
     template <class E> imageblock_slice<E, Layout> slice(const E &, ushort2) const;
 };

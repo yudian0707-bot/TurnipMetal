@@ -48,12 +48,10 @@ bool makeHeap(Device *d) {
 
 static void reuse(Device *d) {
     Heap &heap = state(d).heap;
-    while (!heap.freed.empty() && state(d).jobs.done(heap.freed.front().first)) {
-        const uint32_t slot = heap.freed.front().second;
+    heap.freed.collect(state(d).jobs, [&](uint32_t slot) {
         if (const uint8_t count = heap.counts[slot]) heap.free[count].push_back(slot);
         else heap.freePools.emplace(heap.pools[slot], slot);
-        heap.freed.pop_front();
-    }
+    });
 }
 
 static uint32_t touch(Device *d, uint32_t count) {
@@ -63,6 +61,7 @@ static uint32_t touch(Device *d, uint32_t count) {
     const uint32_t slot = heap.touched;
     heap.touched += count;
     heap.counts.resize(heap.touched);
+    heap.since.resize(heap.touched);
     return slot;
 }
 
@@ -70,13 +69,16 @@ static uint32_t touch(Device *d, uint32_t count) {
 static uint32_t reserve(Device *d, uint32_t count) {
     Heap &heap = state(d).heap;
     reuse(d);
+    uint32_t slot;
     if (std::vector<uint32_t> &free = heap.free[count]; !free.empty()) {
-        const uint32_t slot = free.back();
+        slot = free.back();
         free.pop_back();
-        return slot;
+    } else {
+        slot = touch(d, count);
+        if (!slot) return 0;
+        heap.counts[slot] = uint8_t(count);
     }
-    const uint32_t slot = touch(d, count);
-    if (slot) heap.counts[slot] = uint8_t(count);
+    heap.since[slot] = state(d).jobs.newest();
     return slot;
 }
 
@@ -90,14 +92,17 @@ uint32_t reservePool(Device *d, uint32_t count) {
     std::lock_guard lock(heap.mutex);
     reuse(d);
     const uint32_t slots = count * emptySlots;
+    uint32_t slot;
     if (auto fits = heap.freePools.lower_bound(slots); fits != heap.freePools.end() && fits->first / 2 <= slots) {
-        const uint32_t slot = fits->second;
+        slot = fits->second;
         heap.freePools.erase(fits);
         memset(descriptor(heap, slot), 0, size_t(slots) * shader::heapSlotBytes);
-        return slot;
+    } else {
+        slot = touch(d, slots);                        // which nobody wrote
+        if (!slot) return 0;
+        heap.pools[slot] = slots;
     }
-    const uint32_t slot = touch(d, slots);             // which nobody wrote
-    if (slot) heap.pools[slot] = slots;
+    heap.since[slot] = state(d).jobs.newest();
     return slot;
 }
 
@@ -165,7 +170,7 @@ void releaseSlot(Device *d, uint32_t slot) {
         heap.samplers.erase(shared);
         heap.samplerAt.erase(sampler);
     }
-    heap.freed.push_back({state(d).jobs.newest(), slot});
+    heap.freed.add({heap.since[slot], state(d).jobs.newest()}, slot);
 }
 
 static void write(Device *d, uint32_t slot, VkDescriptorType type, const VkDescriptorDataEXT &data) {

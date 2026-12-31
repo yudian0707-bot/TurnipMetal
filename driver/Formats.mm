@@ -199,6 +199,20 @@ const Coded *coded(MTLPixelFormat metal) {
     return entry == std::end(codedEntries) ? nullptr : &entry->coded;
 }
 
+std::vector<VkFormat> views(VkFormat format) {
+    const auto isTexel = [](const Info &one) { return one.aspects == Color && one.blockWidth == 1 && one.blockBytes; };
+    const auto own = std::ranges::find_if(table, [&](const Info &one) { return one.format == format && isTexel(one); });
+    std::vector<VkFormat> all;
+    if (own == table.end()) return all;
+    // Turnip compresses no image with RGB9E5 in its list (ubwc_possible() in tu_image.cc), but the GPU reads compressed texels in any format
+    // that Vulkan lets them be cast to (ubwc_all_formats_compatible in freedreno_dev_info.h).
+    for (const Info &one : table)
+        if (isTexel(one) && one.blockBytes == own->blockBytes && one.format != VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 &&
+            std::ranges::find(all, one.format) == all.end())
+            all.push_back(one.format);
+    return all;
+}
+
 namespace {
 
 // Codes are Y, Cb, Cr; a component format shows them as red Cr, green Y and blue Cb.

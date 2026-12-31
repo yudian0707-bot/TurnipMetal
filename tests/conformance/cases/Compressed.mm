@@ -107,6 +107,30 @@ template <size_t count> void expectDecoded(const BlockFormat (&formats)[count]) 
     }
 }
 
+struct Footprint {
+    MTLPixelFormat format;
+    NSUInteger width, height;
+};
+
+// Three blocks in each of two rows.
+void expectOneColorABlock(const Footprint &tested, const std::vector<std::array<uint8_t, 16>> &blocks, const std::vector<Color> &colorOf) {
+    id<MTLTexture> image = texture(textureDescriptor(tested.format, tested.width * 3, tested.height * 2, MTLTextureUsageShaderRead));
+    id<MTLBuffer> source = buffer(blocks);
+    blit(^(id<MTLBlitCommandEncoder> encoder) {
+        [encoder copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:48 sourceBytesPerImage:96
+                     sourceSize:MTLSizeMake(tested.width * 3, tested.height * 2, 1) toTexture:image destinationSlice:0 destinationLevel:0
+              destinationOrigin:MTLOriginMake(0, 0, 0)];
+    });
+    const Color *seen = contents<Color>(readAll(image));
+    for (size_t i = 0; i < image.width * image.height; i++) {
+        size_t x = i % image.width, y = i / image.width;
+        Color want = colorOf[y / tested.height * 3 + x / tested.width];
+        if (near(seen[i], want, 0.004f)) continue;
+        mismatch(@"%lux%lu at (%zu, %zu): %@, not %@", tested.width, tested.height, x, y, text(seen[i]), text(want));
+        break;
+    }
+}
+
 }  // namespace
 
 CASE("compressed.bc") {
@@ -121,35 +145,32 @@ CASE("compressed.etc2-and-eac") {
 
 CASE("compressed.astc") {
     if (![device supportsFamily:MTLGPUFamilyApple2]) refused(@"not of the family Apple2");
-    struct {
-        MTLPixelFormat format;
-        NSUInteger width, height;
-    } footprints[] = {{MTLPixelFormatASTC_4x4_LDR, 4, 4}, {MTLPixelFormatASTC_5x4_LDR, 5, 4}, {MTLPixelFormatASTC_6x6_LDR, 6, 6},
-                      {MTLPixelFormatASTC_8x8_LDR, 8, 8}, {MTLPixelFormatASTC_10x5_LDR, 10, 5}, {MTLPixelFormatASTC_12x12_LDR, 12, 12}};
-    for (auto &tested : footprints) {
-        std::vector<std::array<uint8_t, 16>> blocks;
-        std::vector<Color> colorOf;
-        for (int i = 0; i < 6; i++) {
-            std::array<uint8_t, 4> color = {uint8_t(i * 40), uint8_t(255 - i * 9), uint8_t(i), uint8_t(200 + i)};
-            blocks.push_back(expect::astcVoidExtent(color));
-            colorOf.push_back({color[0] / 255.f, color[1] / 255.f, color[2] / 255.f, color[3] / 255.f});
-        }
-        id<MTLTexture> image = texture(textureDescriptor(tested.format, tested.width * 3, tested.height * 2, MTLTextureUsageShaderRead));
-        id<MTLBuffer> source = buffer(blocks);
-        blit(^(id<MTLBlitCommandEncoder> encoder) {
-            [encoder copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:48 sourceBytesPerImage:96
-                         sourceSize:MTLSizeMake(tested.width * 3, tested.height * 2, 1) toTexture:image destinationSlice:0 destinationLevel:0
-                  destinationOrigin:MTLOriginMake(0, 0, 0)];
-        });
-        const Color *seen = contents<Color>(readAll(image));
-        for (size_t i = 0; i < image.width * image.height; i++) {
-            size_t x = i % image.width, y = i / image.width;
-            Color want = colorOf[y / tested.height * 3 + x / tested.width];
-            if (near(seen[i], want, 0.004f)) continue;
-            mismatch(@"%lux%lu at (%zu, %zu): %@, not %@", tested.width, tested.height, x, y, text(seen[i]), text(want));
-            break;
-        }
+    std::vector<std::array<uint8_t, 16>> blocks;
+    std::vector<Color> colorOf;
+    for (int i = 0; i < 6; i++) {
+        std::array<uint8_t, 4> color = {uint8_t(i * 40), uint8_t(255 - i * 9), uint8_t(i), uint8_t(200 + i)};
+        blocks.push_back(expect::astcVoidExtent(color));
+        colorOf.push_back({color[0] / 255.f, color[1] / 255.f, color[2] / 255.f, color[3] / 255.f});
     }
+    const Footprint footprints[] = {{MTLPixelFormatASTC_4x4_LDR, 4, 4}, {MTLPixelFormatASTC_5x4_LDR, 5, 4}, {MTLPixelFormatASTC_6x6_LDR, 6, 6},
+                                    {MTLPixelFormatASTC_8x8_LDR, 8, 8}, {MTLPixelFormatASTC_10x5_LDR, 10, 5}, {MTLPixelFormatASTC_12x12_LDR, 12, 12}};
+    for (const Footprint &tested : footprints) expectOneColorABlock(tested, blocks, colorOf);
+}
+
+CASE("compressed.astc-hdr") {
+    if (![device supportsFamily:MTLGPUFamilyApple6]) refused(@"not of the family Apple6");
+    // 0, 0.5, 1, 1.5, 4, 1024 and 65504, the largest
+    const uint16_t halves[] = {0, 0x3800, 0x3c00, 0x3e00, 0x4400, 0x6400, 0x7bff};
+    const float values[] = {0, 0.5, 1, 1.5, 4, 1024, 65504};
+    // WebGL has every ASTC texture in these formats, also those of the low range.
+    std::vector<std::array<uint8_t, 16>> blocks{expect::astcVoidExtent({0, 51, 102, 255})};
+    std::vector<Color> colorOf{{0, 0.2, 0.4, 1}};
+    for (size_t i = 1; i < 6; i++) {
+        blocks.push_back(expect::astcVoidExtentHdr({halves[i], halves[6 - i], halves[(i + 3) % 7], 0x3c00}));
+        colorOf.push_back({values[i], values[6 - i], values[(i + 3) % 7], 1});
+    }
+    const Footprint footprints[] = {{MTLPixelFormatASTC_4x4_HDR, 4, 4}, {MTLPixelFormatASTC_8x5_HDR, 8, 5}, {MTLPixelFormatASTC_12x12_HDR, 12, 12}};
+    for (const Footprint &tested : footprints) expectOneColorABlock(tested, blocks, colorOf);
 }
 
 CASE("compressed.levels-below-a-block") {

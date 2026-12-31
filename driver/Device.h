@@ -31,6 +31,8 @@ class Submissions;
 @property (nonatomic, readonly) AdrenoMemory *noMemory;
 - (nullable AdrenoMemory *)takeMemoryless:(MTLSizeAndAlign)size;
 - (void)giveMemoryless:(AdrenoMemory *)memory;
+// Lets go of idle memory a while from now: of memoryless textures, and what adreno::keep has.
+- (void)trimLater;
 
 // A texture that is a copy or holds codes takes an encoder more than its slot. Its ID says so, and finds it for as long as it lives.
 - (MTLResourceID)resourceIDOfSpecial:(AdrenoTexture *)texture;

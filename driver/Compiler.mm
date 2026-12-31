@@ -107,9 +107,11 @@ shader::CompileKey tileKey(MTLTileRenderPipelineDescriptor *descriptor) {
     setThreads(key, descriptor.requiredThreadsPerThreadgroup);
     for (unsigned i = 0; i < 8; i++) {
         const MTLPixelFormat color = descriptor.colorAttachments[i].pixelFormat;
+        const format::Info &info = format::info(color);
         const bool srgb = format::twin(color) < color;                      // of the two, Metal counts sRGB last
-        key.setColorCode(i, format::info(color).values == format::Values::Signed ? shader::ColorCode::Signed : srgb ? shader::ColorCode::Srgb
+        key.setColorCode(i, info.values == format::Values::Signed ? shader::ColorCode::Signed : srgb ? shader::ColorCode::Srgb
                             : color == MTLPixelFormatBGR10_XR ? shader::ColorCode::Coded : shader::ColorCode::Plain);
+        if (key.samples > 1 || format::isPacked(info)) key.drawnFormats[i] = format::info(srgb ? format::twin(color) : color).format;
     }
     return key;
 }

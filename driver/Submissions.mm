@@ -127,13 +127,14 @@ NSError *Submissions::submit(Batch &batch, uint64_t start) {
         if (!one.first) one.first = first;
         one.value = value;
         one.refusal = refusal;
-        [one.work wasSubmittedAs:value since:start error:refusal];
     }
-    state.retirement->push(std::move(batch.finished));
+    state.retirement->push(batch.finished);
     if (!value)                                        // which no completed value will tell anyone of
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), [retirement = state.retirement] { retirement->finishDone(); });
-    batch = {};
     if (value) state.submitted = value;
+    // Last: the handlers that this calls for present frames, and a client may ask to be told of the presentation behind its commit.
+    for (const Submitted &one : batch.finished) [one.work wasSubmittedAs:value since:start error:refusal];
+    batch = {};
     return refusal;
 }
 

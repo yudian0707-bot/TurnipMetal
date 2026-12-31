@@ -32,7 +32,7 @@ namespace {
 using Clock = std::chrono::steady_clock;
 // A screen of RGBA16F is 65 MB, and a pass that renders outside tile memory has the kernel find and clear that.
 constexpr size_t memorylessKept = 4;
-constexpr std::chrono::seconds memorylessIdle(2);
+constexpr std::chrono::seconds keptIdle(2);
 
 constexpr uint64_t isSpecial = uint64_t(1) << 63;      // in an MTLResourceID, where shaders do not look
 
@@ -91,7 +91,8 @@ void startThread(const char *name, std::function<void()> run) {
     };
     std::vector<Idle> _memoryless;                     // that no texture has, oldest first
     std::mutex _memorylessLock;
-    bool _trimming;
+    std::atomic<bool> _trimming;
+    dispatch_source_t _pressure;
 }
 
 @synthesize registryID = _registryID, noMemory = _noMemory;
@@ -105,6 +106,10 @@ void startThread(const char *name, std::function<void()> run) {
     IOObjectRetain(accelerator);
     _accelerator = accelerator;
     IORegistryEntryGetRegistryEntryID(accelerator, &_registryID);
+    _pressure = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
+    dispatch_source_set_event_handler(_pressure, ^{ [self trim:{}]; });
+    dispatch_resume(_pressure);
     return self;
 }
 
@@ -168,21 +173,38 @@ void startThread(const char *name, std::function<void()> run) {
 }
 
 - (void)giveMemoryless:(AdrenoMemory *)memory {
-    std::lock_guard lock(_memorylessLock);
-    _memoryless.push_back({memory, Clock::now()});
-    if (_memoryless.size() > memorylessKept) _memoryless.erase(_memoryless.begin());
-    if (!_trimming) [self trimMemoryless];
+    std::vector<Idle> old;                             // freed without the lock
+    {
+        std::lock_guard lock(_memorylessLock);
+        _memoryless.push_back({memory, Clock::now()});
+        if (_memoryless.size() > memorylessKept) {
+            old.push_back(_memoryless.front());
+            _memoryless.erase(_memoryless.begin());
+        }
+    }
+    [self trimLater];
 }
 
-// Lets go of what has been idle for long, and looks again as long as there is any. The caller has the lock.
-- (void)trimMemoryless {
-    _trimming = true;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, std::chrono::nanoseconds(memorylessIdle).count()),
+// Lets go of what has been idle for so long. True if there is more.
+- (bool)trim:(std::chrono::nanoseconds)age {
+    std::vector<Idle> old;                             // freed without the lock
+    bool more;
+    {
+        std::lock_guard lock(_memorylessLock);
+        const auto kept = std::ranges::find_if(_memoryless, [latest = Clock::now() - age](const Idle &one) { return one.since > latest; });
+        old.assign(_memoryless.begin(), kept);
+        _memoryless.erase(_memoryless.begin(), kept);
+        more = !_memoryless.empty();
+    }
+    return adreno::trim(_gpu, age) || more;
+}
+
+- (void)trimLater {
+    if (_trimming.exchange(true)) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, std::chrono::nanoseconds(keptIdle).count()),
                    dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
-        std::lock_guard lock(self->_memorylessLock);
-        std::erase_if(self->_memoryless, [now = Clock::now()](const Idle &one) { return now - one.since >= memorylessIdle; });
-        self->_trimming = false;
-        if (!self->_memoryless.empty()) [self trimMemoryless];
+        self->_trimming = false;                       // first: what comes from here on has a timer of its own
+        if ([self trim:keptIdle]) [self trimLater];
     });
 }
 

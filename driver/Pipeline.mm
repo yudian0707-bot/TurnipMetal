@@ -356,7 +356,6 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
     return self;
 }
 
-// Metal reads and writes attachments of every format as colours. Here a tile function does that as compute functions do with images.
 - (instancetype)initWithDevice:(AdrenoDevice *)device
                 tileDescriptor:(MTLTileRenderPipelineDescriptor *)descriptor
                           tile:(AdrenoFunctionVariant *)tile
@@ -369,18 +368,87 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
     NSString *problem = stageProblem(tile->_output, tileKey(descriptor));
     _usedColors = compiled.readsAttachments | compiled.writesAttachments;
     _imageblockBytes = compiled.imageblockBytes;
-    forEachBit(_usedColors, [&](unsigned i) {
-        const MTLPixelFormat color = descriptor.colorAttachments[i].pixelFormat;
-        const VkFormat format = format::info(color).format;
-        if (!problem && format && !(format::features(device->_gpu->physical, format) & VK_FORMAT_FEATURE_2_STORAGE_IMAGE_BIT))
-            problem = [NSString stringWithFormat:@"compute functions of this GPU, and so tile functions, do not write pixel format %lu", color];
-    });
+    _colorBytes = compiled.colorBytes;
     if (!problem && (!_tileStage.load(device->_gpu, tile->_output) ||
-                     !(_tile = kernelFunction(device->_gpu, _tileStage, compiled)).pipeline))
+                     !(_tile = kernelFunction(device->_gpu, _tileStage, compiled)).pipeline ||
+                     (compiled.drawsAttachments && !(_drawing = [self makeDrawing:compiled.drawsAttachments]))))
         problem = noMemory;
     if (!problem) return self;
     if (error) *error = problem;
     return nil;
+}
+
+// Null without memory for it.
+- (VkPipeline)makeDrawing:(uint8_t)attachments __attribute__((objc_direct)) {
+    const adreno::ShaderLink vertex = _tileStage.link(1), fragment = _tileStage.link(2);
+    const VkPipelineShaderStageCreateInfo stages[] = {stageInfo(vertex, VK_SHADER_STAGE_VERTEX_BIT), stageInfo(fragment, VK_SHADER_STAGE_FRAGMENT_BIT)};
+    const VkPipelineVertexInputStateCreateInfo input = {.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    const VkPipelineInputAssemblyStateCreateInfo assembly = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
+        .topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST,
+    };
+    const VkRect2D all = {.extent = {16384, 16384}};    // more than any pass has
+    const VkPipelineViewportStateCreateInfo viewport = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO,
+        .viewportCount = 1,
+        .scissorCount = 1,
+        .pScissors = &all,
+    };
+    // A triangle that is much larger than the pass has its sides clipped where they do not belong.
+    const VkDynamicState set = VK_DYNAMIC_STATE_VIEWPORT;
+    const VkPipelineDynamicStateCreateInfo dynamic = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO,
+        .dynamicStateCount = 1,
+        .pDynamicStates = &set,
+    };
+    const VkPipelineRasterizationStateCreateInfo rasterization = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
+        .lineWidth = 1,
+    };
+    const VkPipelineMultisampleStateCreateInfo multisample = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
+        .rasterizationSamples = VkSampleCountFlagBits(std::max<NSUInteger>(_tileDescriptor.rasterSampleCount, 1)),
+    };
+    const VkPipelineDepthStencilStateCreateInfo depthStencil = {.sType = VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    VkPipelineColorBlendAttachmentState blend[8] = {};
+    VkFormat formats[8] = {};
+    forEachBit(attachments, [&](unsigned i) {
+        blend[i].colorWriteMask = 15;
+        formats[i] = format::info(_tileDescriptor.colorAttachments[i].pixelFormat).format;
+    });
+    const VkPipelineColorBlendStateCreateInfo blendInfo = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO,
+        // Beside a colour that the function wrote, the others are read to stay.
+        .flags = attachments & (attachments - 1)
+                     ? VkPipelineColorBlendStateCreateFlags(VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT)
+                     : 0,
+        .attachmentCount = uint32_t(std::bit_width(attachments)),
+        .pAttachments = blend,
+    };
+    const VkPipelineRenderingCreateInfo rendering = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO,
+        .colorAttachmentCount = blendInfo.attachmentCount,
+        .pColorAttachmentFormats = formats,
+    };
+    const VkGraphicsPipelineCreateInfo info = {
+        .sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO,
+        .pNext = &rendering,
+        .flags = VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT,
+        .stageCount = std::size(stages),
+        .pStages = stages,
+        .pVertexInputState = &input,
+        .pInputAssemblyState = &assembly,
+        .pViewportState = &viewport,
+        .pRasterizationState = &rasterization,
+        .pMultisampleState = &multisample,
+        .pDepthStencilState = &depthStencil,
+        .pColorBlendState = &blendInfo,
+        .pDynamicState = &dynamic,
+        .layout = _device->_gpu->layout,
+    };
+    VkPipeline pipeline = VK_NULL_HANDLE;
+    vkCreateGraphicsPipelines(_device->_gpu->handle, VK_NULL_HANDLE, 1, &info, nullptr, &pipeline);
+    return pipeline;
 }
 
 - (NSString *)refusalForCommands {
@@ -392,7 +460,7 @@ Pipeline *_Nullable findVariant(PipelineVariants<Pipeline *> &variants, uint64_t
     if (_mapsColors) return @"whose colours the encoder maps";
     if (_amplifies) return @"that amplifies vertices";
     if (_ordered) return @"whose fragments wait for others or read the attachments";
-    if (_fragment.arguments.readsPositions) return @"whose fragments ask for the sample positions of the pass";
+    if (_fragment.arguments.readsPositions || _fragment.arguments.readsTiles) return @"whose fragments ask for the sample positions or the tiles of the pass";
     return _descriptor.rasterizationEnabled ? nil : @"without rasterization";
 }
 static std::mutex choosableLock;
@@ -589,7 +657,7 @@ uint32_t disputedStrides(AdrenoDevice *device) {
 
 - (void)dealloc {
     if (_forCommands) adreno::free(_device->_gpu, _chosen);
-    for (VkPipeline pipeline : {_pipeline, _object.pipeline, _mesh.pipeline, _tile.pipeline})
+    for (VkPipeline pipeline : {_pipeline, _object.pipeline, _mesh.pipeline, _tile.pipeline, _drawing})
         if (pipeline) vkDestroyPipeline(_device->_gpu->handle, pipeline, nullptr);
     for (const auto &[pass, pipeline] : _forPasses)
         if (pipeline) vkDestroyPipeline(_device->_gpu->handle, pipeline, nullptr);

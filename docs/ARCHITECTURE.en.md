@@ -179,7 +179,7 @@ This GPU runs no mesh functions in its render pass. Object and mesh functions th
 
 ### Tile shaders and imageblocks
 
-A tile function is a compute function that runs between the draws of a pass and works on what they left in the attachments. Turnip dispatches it within the pass, once for each region it renders, so nothing is written out to memory and read back in between. An implicit imageblock is the attachments themselves. One with an explicit layout is memory that lasts as long as the pass and that fragment functions and tile functions share.
+A tile function is a compute function that runs between the draws of a pass and works on what they left in the attachments. Turnip dispatches it within the pass, once for each region it renders, so nothing is written out to memory and read back in between. An implicit imageblock is the attachments themselves. This GPU's compute functions cannot write a single sample of a multisampled attachment, nor `BGR5A1`, `B5G6R5`, `ABGR4` and `A1BGR5`; such colours go to memory in the attachment's format, and a draw behind the function puts them into the attachments. What the function reads back meanwhile is what the attachment is going to hold. An imageblock with an explicit layout is memory that lasts as long as the pass and that fragment functions and tile functions share.
 
 ### Memory for parts of a texture
 
@@ -191,8 +191,8 @@ The GPU has no code that several programs share. Functions from a table, binary 
 
 ### Compute: right, then fast
 
-- **8×8 matrices.** The matrix products of MLX, PyTorch and Metal Performance Shaders rest on `simdgroup_float8x8`. Each of a simdgroup's 32 threads holds two of the elements, and a product uses the GPU's instruction for exchange between threads, without going through memory. Which thread holds what is not free to choose: the shaders of these frameworks work out row and column from the thread's number, and another layout gives wrong products;
-- **Unrolled loops.** Metal's front end leaves loops marked for the driver to unroll. Once they are, temporary arrays fit in registers. The compiler builds such functions twice and keeps the one that uses less memory;
+- **8×8 matrices.** The matrix products of MLX, PyTorch and Metal Performance Shaders rest on `simdgroup_float8x8`. Each of a simdgroup's 32 threads holds two of the elements, and a product uses the GPU's instructions for exchange between threads, without going through memory. There are two: one reaches any thread, but shares its unit with memory accesses and carries one word at a time. The other stays within a quad, a group of four threads, and the texture unit does it alongside. So what other quads hold is fetched once and then passed on within the quad. Two elements of 16 bits cross as one word of 32, and become single precision only after that: the compiler recognises where MLX's shaders widen half precision before they multiply. Which thread holds what is not free to choose: the shaders of these frameworks work out row and column from the thread's number, and another layout gives wrong products;
+- **Unrolled loops.** Metal's front end leaves loops marked for the driver to unroll. A loop without the mark is unrolled too, if it has a fixed number of turns and its counter indexes a temporary array. Once they are unrolled, temporary arrays fit in registers. The compiler builds such functions twice and keeps the one that uses less memory;
 - **Precise maths.** Outside fast math, Metal says how many units in the last place each function may be off, and the hardware's own instructions miss that. Division, `sqrt`, `sin`, `exp`, `pow` and others correct the hardware's result, and all of them meet it. Fast math and half precision generally use the hardware's instructions. For half `fmod` and `frem`, the compiler reduces the dividend in two single-precision steps to avoid rounding the intermediate product to half.
 
 ### Several programs share the GPU
@@ -203,7 +203,8 @@ The GPU has four hardware queues. The desktop's compositor has the first and alw
 
 The kernel's interface has twelve methods and three kinds of object: memory, timelines and queues. Two of the methods are for OpenGL's windows only.
 
-- A process may free memory at any time; the kernel reclaims it once the GPU is done with it. User space has no deferred freeing and no cache keyed by address, so the structure leaves no room for stale pictures and leaked memory;
+- A process may free memory at any time; the kernel reclaims it once the GPU is done with it. The textures and buffers an application has just let go of stay with the driver for the next of about the same size, which saves the kernel finding memory and building page tables: they are used again only once the GPU is done with them, and zeroed. A process keeps at most 64 MiB, for two to four seconds, and gives it back at once when the system runs short of memory. There is no cache keyed by address, and nothing old shows;
+- an IOSurface keeps its pages wired and mapped for the GPU between two uses, because a large one takes milliseconds to get them back. They go, those of the least recently used first, when the system reports memory pressure, when another allocation would not fit into the GPU's budget, or when the owner makes the surface purgeable. The compositor's surfaces get their pages ahead of other programs';
 - a submission names the IOSurfaces it uses and whether it reads or writes them. The kernel runs a reader after the writer, across processes too, and the display driver waits for a picture to be finished by the same rule;
 - when a job is done, the kernel writes the progress to a page of memory; each process has a page of its own, mapped read-only. A waiting thread sees it directly, without a system call;
 - when a program hangs the GPU, only the unfinished jobs of that queue are skipped. The GPU is back in about 7 ms, and other applications and the program's other queues go on. A computation may take as long as it likes: every second the kernel asks it to make room for others for a moment, and only a job that has not done so within five seconds counts as hung. A program that hangs the GPU three times, each within a minute of the last, gets no more of it; the compositor is exempt.
@@ -273,8 +274,8 @@ Whether something is supported can be asked of the device. What it lacks fails w
 
 - Ray tracing: motion, curves, and writing structures to files;
 - indirect command buffers: mesh draws, barriers between render commands, and raster, depth or stencil state of their own;
-- tile shaders: imageblocks with several samples a pixel, passes of several layers, and `BGR5A1`, `B5G6R5`, `ABGR4` and `A1BGR5` attachments. Programs ask for tile shaders by the family Apple 4, which has the first of these and is not reported;
 - vertex amplification above two views, or together with tessellation or mesh functions;
+- tile shaders: imageblocks with an explicit layout that share the memory of the attachments (`alias_implicit_imageblock`), or that a fragment function returns together with its depth or stencil. In indirect command buffers, a render pipeline that a shader chooses cannot use imageblocks or the threadgroup memory of a pass, and a dispatch cannot use an imageblock with an explicit layout;
 - rasterization rate maps save shading, not memory: the picture keeps its size. A map has one layer;
 - GPU counters other than timestamps where a pass begins and ends, and the counters of accesses to sparse textures;
 - an `fma()` that rounds once: this GPU rounds a multiplication and its addition separately, also in `a * b + c` of halves, so the last place may differ from an Apple GPU's.

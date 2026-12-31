@@ -243,9 +243,7 @@ void Translator::endMesh() {
 
 nir_shader *Translator::meshVertices(const nir_shader_compiler_options *options) {
     const MeshType &mesh = entry.mesh;
-    b = nir_builder_init_simple_shader(MESA_SHADER_VERTEX, options, "mesh");
-    shader = b.shader;
-    impl = b.impl;
+    begin(MESA_SHADER_VERTEX, options);
     const auto addressOf = [&](uint32_t offset) { return nir_pack_64_2x32(&b, loadRecord(&b, shader::Stage::Vertex, offset, 2)); };
     // What an index says, see Meshlet.
     const unsigned half = Meshlet::indexBits(sharesVertices()) / 2;
@@ -285,8 +283,7 @@ nir_shader *Translator::meshVertices(const nir_shader_compiler_options *options)
     }
     if (asksPrimitives()) outputVariable(VARYING_SLOT_VAR0 + shader::primitiveNumberVarying, GLSL_TYPE_UINT, number);
     if (asksVertices()) numberVertex();
-    nir_shader_gather_info(shader, impl);
-    return std::exchange(shader, nullptr);
+    return end();
 }
 
 }  // namespace compiler

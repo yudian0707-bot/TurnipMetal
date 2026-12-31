@@ -653,7 +653,7 @@ void meshes() {
     });
 }
 
-// ---- memory: how fast the CPU and the GPU reach a large buffer in each storage mode
+// ---- memory: how fast the CPU and the GPU reach a large buffer in each storage mode, and what memory for one command buffer costs
 
 void memory() {
     constexpr NSUInteger bytes = 128 << 20;
@@ -700,6 +700,98 @@ void memory() {
         gpuWrites.print(name + ": GPU writes", 1e-9, "GB/s");
         if (!(mode.options & MTLResourceStorageModePrivate)) cpuReads.print(name + ": CPU reads what it wrote", 1e-9, "GB/s");
     }
+
+    const auto forOneCommandBuffer = [](const char *name, void (^use)(id<MTLCommandBuffer>)) {
+        Samples took;
+        for (int i = 0; i < 110; i++) {
+            const double began = now();
+            @autoreleasepool {
+                id<MTLCommandBuffer> commands = [queue commandBuffer];
+                use(commands);
+                finish(commands);
+            }
+            if (i >= 10) took.add(now() - began);
+        }
+        took.print(name, 1e3, "ms");
+    };
+    forOneCommandBuffer("a 2048x2048 texture, made, cleared and let go", ^(id<MTLCommandBuffer> commands) {
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.colorAttachments[0].texture = image(2048, 2048);
+        pass.colorAttachments[0].loadAction = MTLLoadActionClear;
+        pass.colorAttachments[0].storeAction = MTLStoreActionStore;
+        [[commands renderCommandEncoderWithDescriptor:pass] endEncoding];
+    });
+    id<MTLBuffer> to = buffer(1 << 20);
+    forOneCommandBuffer("a buffer of 1 MiB, made, filled, copied and let go", ^(id<MTLCommandBuffer> commands) {
+        id<MTLBuffer> from = buffer(1 << 20);
+        memset(from.contents, 1, 1 << 20);
+        id<MTLBlitCommandEncoder> encoder = [commands blitCommandEncoder];
+        [encoder copyFromBuffer:from sourceOffset:0 toBuffer:to destinationOffset:0 size:1 << 20];
+        [encoder endEncoding];
+    });
+
+    // What is made and let go of while the GPU is far behind.
+    constexpr int behind = 60, each = 100;
+    id<MTLCommandQueue> waiting = [device newCommandQueueWithMaxCommandBufferCount:behind];
+    id<MTLSharedEvent> event = [device newSharedEvent];
+    id<MTLCommandBuffer> last;
+    for (int i = 0; i < behind; i++) {
+        last = [waiting commandBuffer];
+        [last encodeWaitForEvent:event value:1];
+        [last commit];
+    }
+    const auto beside = [&](const char *what, id (^make)()) {
+        Samples took;
+        for (int i = 0; i < 50; i++) {
+            const double began = now();
+            for (int j = 0; j < each; j++) @autoreleasepool { (void)make(); }
+            took.add((now() - began) / each);
+        }
+        took.print(std::string(what) + ", made and let go, 60 jobs unfinished", 1e6, "us");
+    };
+    beside("a buffer of 256 bytes", ^id { return buffer(256); });
+    id<MTLTexture> viewed = image(64, 64);
+    beside("a view of a texture", ^id { return [viewed newTextureViewWithPixelFormat:viewed.pixelFormat]; });
+    event.signaledValue = 1;
+    [last waitUntilCompleted];
+
+    // A long page that is read, then scrolled: the surface of TurnipMetal's issue 22.
+    id<MTLTexture> page = surfaceImage(9740, 5479);
+    const auto clear = [&] {
+        const double began = now();
+        @autoreleasepool {
+            id<MTLCommandBuffer> commands = [queue commandBuffer];
+            encode(commands, {.target = page, .load = MTLLoadActionClear});
+            finish(commands);
+        }
+        return now() - began;
+    };
+    clear();
+    Samples again, afterPause;
+    for (int i = 0; i < 5; i++) {
+        again.add(clear());
+        usleep(3'200'000);                                 // the issue's pause
+        afterPause.add(clear());
+    }
+    again.print("a surface of 204 MiB, cleared again", 1e3, "ms");
+    afterPause.print("a surface of 204 MiB, cleared after 3.2 s without use", 1e3, "ms");
+
+    // As many allocations as the game of onepluspad-2pro-macos's issue 1097 has in its set, which it commits four times a frame.
+    NSError *error;
+    id<MTLResidencySet> resident = [device newResidencySetWithDescriptor:[MTLResidencySetDescriptor new] error:&error];
+    if (!resident) quit(@"no residency set", error);
+    for (int i = 0; i < 6106; i++) [resident addAllocation:buffer(256)];
+    [resident commit];
+    id<MTLBuffer> changing = buffer(256);
+    Samples commits;
+    for (int i = 0; i < 1000; i++) {
+        if (i % 2) [resident removeAllocation:changing];
+        else [resident addAllocation:changing];
+        const double began = now();
+        [resident commit];
+        commits.add(now() - began);
+    }
+    commits.print("a residency set of 6107, committed with one change", 1e6, "us");
 }
 
 // ---- pipelines: compiled for the first time, again in this process, and again in another one; and many at once

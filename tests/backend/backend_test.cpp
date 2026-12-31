@@ -17,6 +17,7 @@
 
 #include <mach/mach_time.h>
 #include "darwin/backend/device.h"
+#include "tu_cmd_buffer.h"
 #include "tu_image.h"
 #include "tu_pipeline.h"
 #include "tu_util.h"
@@ -112,7 +113,7 @@ static void aRangeIsReusedOnceTheGpuIsDone(Queue *queue) {
 }
 
 static void largeAllocationsAreTheKernels(Queue *queue) {
-    const Allocation a = allocation(1 << 20, Storage::Private);
+    const Allocation a = allocation(33 << 20, Storage::Private);
     const fake::Bo *bo = fake::find(a.address);
     CHECK(bo->iova == a.address && !a.offset && !a.contents && bo->flags == GpuBoNoCpu);
     CHECK(setPurgeable(device, a, Purgeable::Volatile) == Purgeable::Keep && bo->state == GpuBoVolatile);
@@ -138,6 +139,142 @@ static void largeAllocationsAreTheKernels(Queue *queue) {
     Allocation none;
     CHECK(!allocate(device, 1 << 20, 16, Storage::Shared, &none));
     fake::budget = UINT64_MAX;
+}
+
+static void whatIsKeptIsUsedAgain(Queue *queue) {
+    constexpr VkDeviceSize page = 16 << 10, piece = 1 << 20;
+    const Allocation a = allocation(piece + 1), b = allocation(piece + 5 * page, Storage::Private), c = allocation(piece, Storage::Cached);
+    CHECK(a.bytes == piece + page && fake::find(a.address)->bytes == a.bytes && !b.contents);
+    memset(a.contents, 1, a.bytes);
+    memset(fake::find(b.address)->memory, 1, b.bytes);
+    fake::finishAtOnce(false);
+    VkCommandBuffer buffer = commands();
+    CHECK(run(queue, buffer));
+    for (const Allocation &each : {b, a, c})
+        CHECK(keep(device, each));
+
+    const Allocation early = allocation(piece);        // while the GPU may still use them
+    CHECK(early.address != a.address && early.address != b.address);
+    fake::finish(1);
+    unsigned made = fake::calls[GpuMethodBoCreate];
+    const Allocation best = allocation(piece, Storage::Private), next = allocation(piece);
+    CHECK(best.address == a.address && best.bytes == a.bytes && !best.contents);
+    CHECK(next.address == b.address && zeroed(next) && fake::calls[GpuMethodBoCreate] == made);
+    const char *memory = fake::find(best.address)->memory;
+    CHECK(std::all_of(memory, memory + best.bytes, [](char byte) { return !byte; }));
+    const Allocation smaller = allocation(piece - 9 * page, Storage::Cached);           // of 55 pages: 64 are too many
+    const Allocation fits = allocation(piece - 7 * page, Storage::Cached);
+    CHECK(smaller.address != c.address && fits.address == c.address);
+
+    CHECK(!keep(device, allocation(33 << 20)) && !keep(device, allocation(100)));
+    const uint64_t before = fake::liveBytes();
+    const Allocation first = allocation(30 << 20), second = allocation(30 << 20), third = allocation(20 << 20);
+    CHECK(keep(device, first) && keep(device, second) && keep(device, third));
+    CHECK(fake::liveBytes() == before + (50 << 20) && !fake::find(first.address));
+    CHECK(trim(device, std::chrono::hours(1)) && fake::find(second.address));
+    CHECK(!trim(device, {}) && fake::liveBytes() == before);
+
+    CHECK(keep(device, allocation(30 << 20)));
+    fake::budget = fake::liveBytes();
+    const Allocation instead = allocation(20 << 20);
+    fake::budget = UINT64_MAX;
+    for (const Allocation &each : {early, best, next, smaller, fits, instead})
+        free(device, each);
+    recycle(device, buffer);
+    fake::finishAtOnce(true);
+}
+
+// A queue may wait for an event for ever. Only what was there when its job was submitted waits with it.
+static void aWaitingQueueHoldsNothingYounger(Queue *queue) {
+    constexpr VkDeviceSize piece = 1 << 20;
+    const auto let = [](const Allocation &small, const Allocation &large, uint32_t slot) {
+        free(device, small);
+        CHECK(keep(device, large));
+        releaseSlot(device, slot);
+    };
+    trim(device, {});
+    const Allocation olderSmall = allocation(1000), olderLarge = allocation(piece);
+    const uint32_t olderSlot = reserveTexture(device, 0), olderPool = reservePool(device, 3);
+    Queue *waiting = makeQueue(device);
+    Event *event = makeEvent(device, 0);
+    const EventPoint waits[] = {{event, 1}};
+    CHECK(submit(device, waiting, {}, {}, waits, {}));
+
+    std::set<uint64_t> smalls, larges;
+    std::set<uint32_t> slots, pools;
+    for (int i = 0; i < 100; i++) {
+        const Allocation small = allocation(1000), large = allocation(piece);
+        const uint32_t slot = reserveTexture(device, 0), pool = reservePool(device, 3);
+        smalls.insert(small.address), larges.insert(large.address), slots.insert(slot), pools.insert(pool);
+        if (i) {                                       // the first ones no job uses
+            VkCommandBuffer buffer = commands();
+            CHECK(run(queue, buffer));
+            recycle(device, buffer);
+        }
+        let(small, large, slot);
+        releaseSlot(device, pool);
+        if (i == 50) let(olderSmall, olderLarge, olderSlot), releaseSlot(device, olderPool);
+    }
+    CHECK(smalls.size() == 1 && larges.size() == 1 && slots.size() == 1 && pools.size() == 1);
+    CHECK(!smalls.count(olderSmall.address) && !larges.count(olderLarge.address) && !slots.count(olderSlot) && !pools.count(olderPool));
+
+    signal(device, event, 1);
+    const Allocation small[] = {allocation(1000), allocation(1000)}, large[] = {allocation(piece), allocation(piece)};
+    const uint32_t slot[] = {reserveTexture(device, 0), reserveTexture(device, 0)}, pool[] = {reservePool(device, 3), reservePool(device, 3)};
+    CHECK(small[0].address == olderSmall.address || small[1].address == olderSmall.address);
+    CHECK(large[0].address == olderLarge.address || large[1].address == olderLarge.address);
+    CHECK((slot[0] == olderSlot || slot[1] == olderSlot) && (pool[0] == olderPool || pool[1] == olderPool));
+    for (int i = 0; i < 2; i++) let(small[i], large[i], slot[i]), releaseSlot(device, pool[i]);
+    trim(device, {});
+    freeQueue(device, waiting);
+    freeEvent(device, event);
+}
+
+// A job that is older than memory may know the sparse buffer's addresses that the memory was bound to.
+static void memoryOfASparseBufferWaitsForOlderJobs(Queue *queue) {
+    constexpr VkDeviceSize piece = 1 << 20;
+    trim(device, {});
+    const Allocation sparse = allocation(piece, Storage::Sparse);
+    Queue *waiting = makeQueue(device);
+    Event *event = makeEvent(device, 0);
+    const EventPoint waits[] = {{event, 1}};
+    CHECK(submit(device, waiting, {}, {}, waits, {}));
+    Allocation bound = allocation(piece);
+    CHECK(bindPages(device, queue, sparse, &bound, {{0, 0}}) && keep(device, bound));
+    const Allocation meanwhile = allocation(piece);
+    CHECK(meanwhile.address != bound.address);
+    signal(device, event, 1);
+    const Allocation after = allocation(piece);
+    CHECK(after.address == bound.address);
+    for (const Allocation &each : {sparse, meanwhile, after})
+        free(device, each);
+    freeQueue(device, waiting);
+    freeEvent(device, event);
+}
+
+// What two jobs may use is free once both are done, whichever is first.
+static void theLastOfItsUsersFreesMemory(Queue *queue) {
+    Queue *other = makeQueue(device);
+    Event *first = makeEvent(device, 0), *second = makeEvent(device, 0);
+    const EventPoint waits[][1] = {{{first, 1}}, {{second, 1}}};
+    const Allocation a = allocation(20000);
+    CHECK(submit(device, other, {}, {}, waits[0], {}) && submit(device, queue, {}, {}, waits[1], {}));
+    free(device, a);
+    std::vector<Allocation> others;
+    const auto reused = [&] {
+        others.push_back(allocation(20000));
+        return others.back().address == a.address;
+    };
+    CHECK(!reused());
+    signal(device, second, 1);
+    CHECK(!reused());
+    signal(device, first, 1);
+    CHECK(reused());
+    for (const Allocation &each : others)
+        free(device, each);
+    freeQueue(device, other);
+    freeEvent(device, first);
+    freeEvent(device, second);
 }
 
 static void importsKeepTheirIdentity() {
@@ -193,6 +330,7 @@ struct Picture {
     VkImage image;
     VkImageView view;
     Allocation memory;
+    uint32_t layers = 1;
 };
 
 static VkImageAspectFlags aspects(VkFormat format) {
@@ -205,22 +343,23 @@ static VkImageAspectFlags aspects(VkFormat format) {
 }
 
 static Picture picture(uint32_t width, uint32_t height, VkFormat format = VK_FORMAT_B8G8R8A8_UNORM, bool memoryless = false,
-                       VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, const Allocation *memory = nullptr) {
-    Picture p;
+                       VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT, const Allocation *memory = nullptr, uint32_t layers = 1) {
+    Picture p = {.layers = layers};
     const bool color = aspects(format) == VK_IMAGE_ASPECT_COLOR_BIT;
     const VkImageUsageFlags attachment = color ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
     const VkImageUsageFlags usage = attachment | (memoryless ? VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT
                                                              : VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT) |
                                     (color && !memoryless ? VK_IMAGE_USAGE_STORAGE_BIT : 0);
     const VkImageCreateInfo info = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = format,
-                                    .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = samples, .usage = usage};
+                                    .extent = {width, height, 1}, .mipLevels = 1, .arrayLayers = layers, .samples = samples, .usage = usage};
     CHECK(vkCreateImage(device->handle, &info, nullptr, &p.image) == VK_SUCCESS);
     VkMemoryRequirements needs;
     vkGetImageMemoryRequirements(device->handle, p.image, &needs);
     p.memory = memory ? *memory : allocation(needs.size, memoryless ? Storage::Memoryless : Storage::Private, needs.alignment);
     CHECK(vkBindImageMemory(device->handle, p.image, p.memory.memory, p.memory.offset) == VK_SUCCESS);
-    const VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = p.image, .viewType = VK_IMAGE_VIEW_TYPE_2D,
-                                        .format = format, .subresourceRange = {aspects(format), 0, 1, 0, 1}};
+    const VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = p.image,
+                                        .viewType = layers > 1 ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D, .format = format,
+                                        .subresourceRange = {aspects(format), 0, 1, 0, layers}};
     CHECK(vkCreateImageView(device->handle, &view, nullptr, &p.view) == VK_SUCCESS);
     return p;
 }
@@ -229,6 +368,27 @@ static void destroy(const Picture &p) {
     vkDestroyImageView(device->handle, p.view, nullptr);
     vkDestroyImage(device->handle, p.image, nullptr);
     free(device, p.memory);
+}
+
+// Turnip compresses an image for views of other formats when it is told which, and each of them can be compressed.
+static void viewsLeaveAnImageCompressed() {
+    const auto isCompressed = [](VkFormat format, const std::vector<VkFormat> &views) {
+        const VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO,
+                                                  .viewFormatCount = uint32_t(views.size()), .pViewFormats = views.data()};
+        const VkImageCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &list, .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+            .imageType = VK_IMAGE_TYPE_2D, .format = format, .extent = {256, 256, 1}, .mipLevels = 1, .arrayLayers = 1,
+            .samples = VK_SAMPLE_COUNT_1_BIT, .usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT};
+        VkImage image;
+        CHECK(vkCreateImage(device->handle, &info, nullptr, &image) == VK_SUCCESS);
+        const bool compressed = tu_image_from_handle(image)->layout[0].ubwc;
+        vkDestroyImage(device->handle, image, nullptr);
+        return compressed;
+    };
+    CHECK(isCompressed(VK_FORMAT_B8G8R8A8_UNORM, {VK_FORMAT_R32_UINT, VK_FORMAT_B8G8R8A8_UNORM, VK_FORMAT_A2R10G10B10_UNORM_PACK32}));
+    CHECK(!isCompressed(VK_FORMAT_B8G8R8A8_UNORM, {}));
+    CHECK(!isCompressed(VK_FORMAT_R32_UINT, {VK_FORMAT_R32_UINT, VK_FORMAT_E5B9G9R9_UFLOAT_PACK32}));
+    CHECK(!isCompressed(VK_FORMAT_R32G32_UINT, {VK_FORMAT_R32G32_UINT, VK_FORMAT_R64_UINT}));
 }
 
 // With a format for depth or stencil: tests and writes them, and draws to nothing else.
@@ -312,7 +472,7 @@ static void beginPass(VkCommandBuffer buffer, const Picture &target, VkRect2D ar
                       VkAttachmentLoadOp load = VK_ATTACHMENT_LOAD_OP_LOAD, VkAttachmentStoreOp store = VK_ATTACHMENT_STORE_OP_STORE) {
     const VkRenderingAttachmentInfo color = {.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, .imageView = target.view,
                                              .imageLayout = VK_IMAGE_LAYOUT_GENERAL, .loadOp = load, .storeOp = store};
-    const VkRenderingInfo info = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = flags, .renderArea = area, .layerCount = 1,
+    const VkRenderingInfo info = {.sType = VK_STRUCTURE_TYPE_RENDERING_INFO, .flags = flags, .renderArea = area, .layerCount = target.layers,
                                   .colorAttachmentCount = 1, .pColorAttachments = &color};
     vkCmdBeginRendering(buffer, &info);
 }
@@ -460,7 +620,7 @@ static void theHeapMovesUnderCommandsBeingRecorded(Queue *queue) {
 
 struct Seen {
     std::vector<uint32_t> primMode;                    // GRAS_SC_CNTL.SINGLE_PRIM_MODE at each draw
-    unsigned sysmemOnly = 0, tiles = 0, draws = 0;
+    unsigned sysmemOnly = 0, tiles = 0, draws = 0, samples = 0;
 };
 
 static Seen look(const fake::Job &job) {
@@ -476,6 +636,8 @@ static Seen look(const fake::Job &job) {
             seen.sysmemOnly++;
         } else if (packet.opcode == CP_SET_MARKER && (packet.payload[0] & A6XX_CP_SET_MARKER_0_MODE__MASK) == RM6_BIN_RENDER_START) {
             seen.tiles++;
+        } else if (packet.opcode == CP_EVENT_WRITE && (packet.payload[0] & CP_EVENT_WRITE_0_EVENT__MASK) == ZPASS_DONE) {
+            seen.samples++;
         }
     });
     streams.run(job);
@@ -1097,6 +1259,51 @@ static void onlyTilesOfTheRenderAreaAreDrawn(Queue *queue) {
     destroy(target);
 }
 
+// On A8xx with generic clear, clearing a UBWC attachment in SYSMEM fast-clears its flag buffer rather than writing cpp bytes per pixel.
+// A single non-blending Clear+Store draw should stay in SYSMEM without entering GMEM tuning, while multi-draw, no-store, blending, or
+// linear clears still tune for GMEM.
+static void aSingleDrawClearingACompressedTargetStaysInSysmem(Queue *queue) {
+    const Picture compressed = picture(1024, 1024);
+    Picture linear{};
+    {
+        const VkImageCreateInfo info = {
+            .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_B8G8R8A8_UNORM,
+            .extent = {1024, 1024, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+            .tiling = VK_IMAGE_TILING_LINEAR, .usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT};
+        CHECK(vkCreateImage(device->handle, &info, nullptr, &linear.image) == VK_SUCCESS);
+        VkMemoryRequirements needs;
+        vkGetImageMemoryRequirements(device->handle, linear.image, &needs);
+        linear.memory = allocation(needs.size, Storage::Private, needs.alignment);
+        CHECK(vkBindImageMemory(device->handle, linear.image, linear.memory.memory, linear.memory.offset) == VK_SUCCESS);
+        const VkImageViewCreateInfo view = {.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = linear.image,
+                                            .viewType = VK_IMAGE_VIEW_TYPE_2D, .format = VK_FORMAT_B8G8R8A8_UNORM,
+                                            .subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+        CHECK(vkCreateImageView(device->handle, &view, nullptr, &linear.view) == VK_SUCCESS);
+    }
+    VkPipeline plain = graphics("fragment0", false), blended = graphics("fragment0", true);
+    auto pass = [&](const Picture &target, VkPipeline pipeline, unsigned draws, VkAttachmentStoreOp store) {
+        VkCommandBuffer buffer = commands();
+        beginPass(buffer, target, {{0, 0}, {1024, 1024}}, 0, VK_ATTACHMENT_LOAD_OP_CLEAR, store);
+        for (unsigned i = 0; i < draws; i++)
+            draw(buffer, pipeline, {1024, 1024}, i);
+        vkCmdEndRendering(buffer);
+        CHECK(run(queue, buffer));
+        const Seen seen = look(fake::jobs.back());
+        recycle(device, buffer);
+        return seen;
+    };
+    const Seen single = pass(compressed, plain, 1, VK_ATTACHMENT_STORE_OP_STORE);
+    CHECK(!single.tiles && !single.samples);
+    CHECK(pass(compressed, plain, 2, VK_ATTACHMENT_STORE_OP_STORE).samples > 0);
+    CHECK(pass(compressed, blended, 1, VK_ATTACHMENT_STORE_OP_STORE).samples > 0);
+    CHECK(pass(compressed, plain, 1, VK_ATTACHMENT_STORE_OP_DONT_CARE).samples > 0);
+    CHECK(pass(linear, plain, 1, VK_ATTACHMENT_STORE_OP_STORE).samples > 0);
+    vkDestroyPipeline(device->handle, plain, nullptr);
+    vkDestroyPipeline(device->handle, blended, nullptr);
+    destroy(linear);
+    destroy(compressed);
+}
+
 // ---- depth and stencil
 
 // Both of them, in one picture or in two, and a letter for the plane of each.
@@ -1302,8 +1509,8 @@ static const fake::Bo *kernels(const Allocation &a) { return fake::byHandle(tu_d
 
 static void addressesGetMemoryPageByPage(Queue *queue) {
     const uint64_t before = fake::liveBytes();
-    const Allocation sparse = allocation(64 << 20, Storage::Sparse), small = allocation(3 * pageBytes, Storage::Private, pageBytes),
-                     large = allocation(8 << 20, Storage::Private);
+    const Allocation sparse = allocation(64 << 20, Storage::Sparse);
+    Allocation small = allocation(3 * pageBytes, Storage::Private, pageBytes), large = allocation(8 << 20, Storage::Private);
     CHECK(sparse.address && !sparse.contents && !sparse.offset && sparse.bytes == 64 << 20);
     CHECK(fake::liveBytes() <= before + (64 << 20) && fake::liveBytes() >= before + (8 << 20));
     const auto &bound = kernels(sparse)->bound;
@@ -1529,11 +1736,12 @@ static Launch launch(Queue *queue, VkPipeline pipeline, const Dispatch &work) {
 
 static uint32_t field(uint32_t value, unsigned low, unsigned bits) { return value >> low & ((1u << bits) - 1); }
 
-// A dispatch in a pass goes to every tile of it once, whether the hardware renders all at a time or some, and finds the attachment where the
-// draws beside it do. Those are over before it reads, and wait until it has written.
+// A dispatch in a pass goes to every tile of its layers once, whether the hardware renders all at a time or some, and finds the attachment where the
+// draws beside it do. Those are over before it reads, and wait until it has written. A draw may do the rest for it, which nobody notices.
 static void aTileFunctionRunsForEveryTile(Queue *queue) {
     constexpr VkExtent2D size = {2000, 1900}, tile = {32, 32};         // more than fits into tile memory
-    const Picture target = picture(size.width, size.height);
+    constexpr uint32_t layers = 2;
+    const Picture target = picture(size.width, size.height, VK_FORMAT_B8G8R8A8_UNORM, false, VK_SAMPLE_COUNT_1_BIT, nullptr, layers);
     VkPipeline draws = graphics("fragment0"), halves = compute("tile");
     const Allocation memory = allocation(sizeof(shader::Tiles));
     const VkFormat format = VK_FORMAT_B8G8R8A8_UNORM;
@@ -1548,6 +1756,12 @@ static void aTileFunctionRunsForEveryTile(Queue *queue) {
         vkCmdBindPipeline(child, VK_PIPELINE_BIND_POINT_COMPUTE, halves);
         vkCmdPushConstants(child, device->layout, VK_SHADER_STAGE_ALL, 0, sizeof memory.address, &memory.address);
         dispatchTiles(child, memory.address, {tile.width, tile.height}, 0);
+        const uint32_t nowhere = VK_ATTACHMENT_UNUSED;
+        const VkRenderingAttachmentLocationInfo locations = {
+            .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_LOCATION_INFO, .colorAttachmentCount = 1, .pColorAttachmentLocations = &nowhere};
+        vkCmdSetRenderingAttachmentLocations(child, &locations);
+        drawBehindTiles(child, draws, {size.width, size.height, layers});
+        CHECK(tu_cmd_buffer_from_handle(child)->vk.dynamic_graphics_state.cal.color_map[0] == MESA_VK_ATTACHMENT_UNUSED);
         draw(child, draws, size, 1);
         CHECK(vkEndCommandBuffer(child) == VK_SUCCESS);
         expectTileFunctions(buffer, {&memory.address, 1}, tile);
@@ -1558,17 +1772,22 @@ static void aTileFunctionRunsForEveryTile(Queue *queue) {
 
         constexpr uint32_t across = DIV_ROUND_UP(size.width, tile.width), down = DIV_ROUND_UP(size.height, tile.height);
         std::vector<int> reached(across * down);
-        unsigned dispatches = 0, drawn = 0, condition = 0;
-        bool flushed = false, waited = false, dispatched = false;
+        unsigned dispatches = 0, drawn = 0, behind = 0, condition = 0;
+        bool flushed = false, waited = false, dispatched = false, binning = false;
         Streams streams([&](const Packet &packet) {
             const auto &p = packet.payload;
+            if (packet.opcode == CP_SET_MARKER) binning = (p[0] & A8XX_CP_SET_MARKER_0_MODE__MASK) == RM6_BIN_VISIBILITY;
+            if (binning) return;
             const auto word = [&](uint32_t reg) { return packet.registers.at(reg); };
             if (packet.opcode == CP_COND_REG_EXEC) condition = p[0];
             if (packet.opcode == CP_EVENT_WRITE7 && (p[0] & CP_EVENT_WRITE7_0_EVENT__MASK) == CCU_CLEAN_COLOR) flushed = true, waited = false;
             if (packet.opcode == CP_WAIT_FOR_IDLE) waited = true, dispatched = false;
             if (packet.opcode == CP_DRAW_INDX_OFFSET) {
                 CHECK(!dispatched);
-                drawn++;
+                const auto counter = packet.registers.find(REG_A6XX_RB_SAMPLE_COUNTER_CNTL);
+                const bool uncounted = counter != packet.registers.end() && counter->second & A6XX_RB_SAMPLE_COUNTER_CNTL_DISABLE;
+                CHECK((p[1] == layers) == uncounted);
+                ++(uncounted ? behind : drawn);
                 flushed = false;
             }
             if (packet.opcode != CP_EXEC_CS_INDIRECT) return;
@@ -1579,7 +1798,7 @@ static void aTileFunctionRunsForEveryTile(Queue *queue) {
             dispatches++;
             shader::Tiles tiles;
             memcpy(&tiles, memory.contents, sizeof tiles);
-            CHECK(tiles.threadgroups[2] == 1 && tiles.first[0] + tiles.threadgroups[0] <= across && tiles.first[1] + tiles.threadgroups[1] <= down);
+            CHECK(tiles.threadgroups[2] == layers && tiles.first[0] + tiles.threadgroups[0] <= across && tiles.first[1] + tiles.threadgroups[1] <= down);
             for (uint32_t y = 0; y < tiles.threadgroups[1]; y++)
                 for (uint32_t x = 0; x < tiles.threadgroups[0]; x++) reached[(tiles.first[1] + y) * across + tiles.first[0] + x]++;
 
@@ -1592,7 +1811,7 @@ static void aTileFunctionRunsForEveryTile(Queue *queue) {
         streams.filterRenderMode = true;
         streams.run(fake::jobs.back());
         CHECK(dispatches && std::ranges::all_of(reached, [](int times) { return times == 1; }));
-        CHECK((dispatches > 1) == (mode == tileMemory) && drawn >= 2 * dispatches);
+        CHECK((dispatches > 1) == (mode == tileMemory) && drawn == 2 * dispatches && behind == dispatches);
         recycle(device, buffer);
         recycle(device, child);
     }
@@ -1919,6 +2138,43 @@ static void aJobEndsWhereACommandBufferDoes(Queue *queue) {
         for (VkCommandBuffer buffer : buffers)
             recycle(device, buffer);
     }
+
+    // End streams within a command buffer so that a single buffer can fill a job.
+    const auto split = [&](const std::vector<unsigned> &sizes, size_t jobs, size_t waited = 0) {
+        std::vector<VkCommandBuffer> buffers;
+        for (unsigned size : sizes) {
+            VkCommandBuffer buffer = commands();
+            tu_cs *cs = &tu_cmd_buffer_from_handle(buffer)->cs;
+            for (unsigned i = 1; i < size; i++) {
+                tu_cs_end(cs);
+                tu_cs_begin(cs);
+                tu_cs_emit_wfi(cs);
+            }
+            CHECK(vkEndCommandBuffer(buffer) == VK_SUCCESS && cs->entry_count == size);
+            buffers.push_back(buffer);
+        }
+        const std::vector<EventPoint> waits(waited, {event, 0});
+        const EventPoint signals[] = {{event, value(event) + 1}};
+        const size_t before = fake::jobs.size();
+        const uint64_t done = submit(device, queue, buffers, {}, waits, signals);
+        CHECK(fake::jobs.size() == before + jobs);
+        if (jobs)
+            CHECK(done == fake::jobs.back().value && value(event) == signals[0].value);
+        else
+            CHECK(!done);
+        for (size_t i = 0; i < jobs; i++) {
+            const fake::Job &job = fake::jobs[before + i];
+            CHECK(job.ibs.size() == sizes[i] && job.signals.size() == (i + 1 == jobs));
+        }
+        for (VkCommandBuffer buffer : buffers)
+            recycle(device, buffer);
+    };
+    split({1, 255, 1}, 3);
+    split({254, 1}, 2);
+    split({255}, 0);
+    split({256}, 0);
+    split({255, 255}, 0);
+    split({256}, 0, 200);       // so many names go in a job in front
     freeEvent(device, event);
     vkDestroyPipeline(device->handle, pipeline, nullptr);
     destroy(target);
@@ -2083,9 +2339,14 @@ int main(int, char **arguments) {
     smallAllocationsShareMemory();
     aRangeIsReusedOnceTheGpuIsDone(queue);
     largeAllocationsAreTheKernels(queue);
+    whatIsKeptIsUsedAgain(queue);
+    aWaitingQueueHoldsNothingYounger(queue);
+    memoryOfASparseBufferWaitsForOlderJobs(queue);
+    theLastOfItsUsersFreesMemory(queue);
     importsKeepTheirIdentity();
     addressesGetMemoryPageByPage(queue);
     tilesAreWhereTheHardwareLooks();
+    viewsLeaveAnImageCompressed();
     equalSamplersShareASlot();
     writesToATextureNotMadeForThemAreLost(queue);
     anyAllocationMayBeRefused(queue);
@@ -2103,6 +2364,7 @@ int main(int, char **arguments) {
     memorylessMemoryGetsItsPagesOnce(queue);
     aBarrierForVertexFunctionsLeavesTileMemory(queue);
     onlyTilesOfTheRenderAreaAreDrawn(queue);
+    aSingleDrawClearingACompressedTargetStaysInSysmem(queue);
     depthAndStencilMayBeTwoPictures(queue);
     aLargerStencilKeepsItsEdges(queue);
     memorylessStencilTakesNoMemory(queue);

@@ -2,8 +2,13 @@
 #include "air.h"
 
 #include <llvm/ADT/APFloat.h>
+#include <llvm/ADT/MapVector.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <llvm/Transforms/Utils/BasicBlockUtils.h>
+#include <llvm/Transforms/Utils/Cloning.h>
+#include <llvm/Transforms/Utils/Local.h>
 #include <map>
 
 namespace compiler {
@@ -142,6 +147,79 @@ MeshType readMeshType(const llvm::MDNode *node) {
     return {items(1), items(2), number(3), number(4), corners};
 }
 
+// Some direct call cycles are impossible at run time. The incoming edge can
+// exclude the comparison outcome required for the call back, even to oneself.
+struct GuardedCall {
+    llvm::CallInst *call;
+    llvm::BranchInst *branch;
+    llvm::FCmpInst *test;
+
+    bool onTrue() const { return branch->getSuccessor(0) == call->getParent(); }
+    auto predicate() const { return onTrue() ? test->getPredicate() : test->getInversePredicate(); }
+};
+
+bool excludes(const GuardedCall &in, const GuardedCall &back) {
+    auto *arg = llvm::dyn_cast<llvm::Argument>(back.test->getOperand(0));
+    auto *bound = llvm::dyn_cast<llvm::ConstantFP>(back.test->getOperand(1));
+    if (!arg || !bound || bound != in.test->getOperand(1)) return false;
+    auto *actual = in.call->getArgOperand(arg->getArgNo());
+    auto before = in.predicate(), after = back.predicate();
+    // At zero, flushing a subnormal could introduce equality on either edge.
+    if (bound->isZero()) {
+        if ((before | after) & llvm::CmpInst::FCMP_OEQ) return false;
+        if (auto *neg = llvm::dyn_cast<llvm::UnaryOperator>(actual); neg && neg->getOpcode() == llvm::Instruction::FNeg) {
+            actual = neg->getOperand(0);
+            before = llvm::CmpInst::getSwappedPredicate(before);
+        }
+    } else if (!bound->getValueAPF().isNormal()) return false;
+    // LLVM's floating predicates are masks of equal, greater, less and unordered.
+    return actual == in.test->getOperand(0) && !(before & after);
+}
+
+void specializeGuardedCalls(llvm::Module &module) {
+    struct Edges {
+        std::vector<GuardedCall> in, out;
+    };
+    llvm::MapVector<llvm::Function *, Edges> edges;
+    for (auto &target : module) {
+        if (!target.hasLocalLinkage() || target.isDeclaration() || target.hasAddressTaken()) continue;
+        for (auto *user : target.users()) {
+            auto *call = llvm::dyn_cast<llvm::CallInst>(user);
+            if (!call || call->getCalledFunction() != &target || !call->getFunction()->hasLocalLinkage()) continue;
+            auto *pred = call->getParent()->getSinglePredecessor();
+            auto *branch = pred ? llvm::dyn_cast<llvm::BranchInst>(pred->getTerminator()) : nullptr;
+            if (!branch || !branch->isConditional()) continue;
+            if (auto *test = llvm::dyn_cast<llvm::FCmpInst>(branch->getCondition())) {
+                edges[&target].in.push_back({call, branch, test});
+                edges[call->getFunction()].out.push_back({call, branch, test});
+            }
+        }
+    }
+    // At most one private copy per original helper. Other sites keep the original
+    // body and the translator still rejects any cycle it actually encounters.
+    for (auto &[function, sites] : edges) {
+        if (sites.out.size() != 1) continue;
+        const auto &back = sites.out.front();
+        llvm::Function *copy = nullptr;
+        for (const auto &in : sites.in) {
+            if (back.call->getCalledFunction() != in.call->getFunction() || !excludes(in, back)) continue;
+            if (!copy) {
+                if (function->cannotDuplicate() || llvm::any_of(llvm::instructions(function), [](const llvm::Instruction &i) {
+                    auto *call = llvm::dyn_cast<llvm::CallBase>(&i);
+                    return call && call->cannotDuplicate();
+                })) break;
+                llvm::ValueToValueMapTy map;
+                copy = llvm::CloneFunction(function, map);
+                auto *branch = llvm::cast<llvm::BranchInst>(map.lookup(back.branch));
+                branch->setCondition(llvm::ConstantInt::getBool(module.getContext(), !back.onTrue()));
+                llvm::ConstantFoldTerminator(branch->getParent());
+                llvm::EliminateUnreachableBlocks(*copy);
+            }
+            in.call->setCalledFunction(copy);
+        }
+    }
+}
+
 }  // namespace
 
 llvm::StringRef Item::kind() const { return keyOf(operandOf(node, kindAt)); }
@@ -255,6 +333,7 @@ EntryPoint readEntryPoint(llvm::Module &module, std::string &called) {
     for (auto &f : entry.intersections) name(f.function);
     llvm::sort(entry.linked, [](auto *x, auto *y) { return handleOf(*x) < handleOf(*y); });
     llvm::sort(entry.intersections, [](auto &x, auto &y) { return handleOf(*x.function) < handleOf(*y.function); });
+    if (entry.stage == shader::Stage::Compute) specializeGuardedCalls(module);
     return entry;
 }
 

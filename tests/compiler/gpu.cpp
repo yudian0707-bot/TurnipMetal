@@ -101,6 +101,13 @@ bool useSets(nir_builder *b, nir_instr *instruction, void *data) {
         nir_def_replace(&op->def, nir_load_global(b, op->def.num_components, op->def.bit_size, address, .align_mul = op->def.bit_size / 8));
         return true;
     }
+    if (op->intrinsic == nir_intrinsic_image_deref_input_attachment_load) {            // for which the software driver takes the first layer
+        nir_def *at = nir_f2u32(b, nir_load_frag_coord(b)), *zero = nir_imm_int(b, 0);
+        nir_def *place = nir_vec4(b, nir_channel(b, at, 0), nir_channel(b, at, 1), nir_load_layer_id(b), zero);
+        nir_def_replace(&op->def, nir_image_deref_load(b, 4, 32, op->src[0].ssa, place, op->src[2].ssa, zero, .image_dim = nir_intrinsic_image_dim(op), .image_array = true,
+                                                       .access = nir_intrinsic_access(op), .dest_type = nir_intrinsic_dest_type(op)));
+        return true;
+    }
     static const std::map<nir_intrinsic_op, nir_intrinsic_op> images = {{nir_intrinsic_image_heap_load, nir_intrinsic_image_deref_load},
                                                                        {nir_intrinsic_image_load, nir_intrinsic_image_deref_load},
                                                                        {nir_intrinsic_image_store, nir_intrinsic_image_deref_store},
@@ -139,7 +146,11 @@ bool useCommonOperations(nir_builder *b, nir_alu_instr *alu, void *) {
     nir_def *result;
     switch (alu->op) {
     case nir_op_ffma: result = nir_ffma_weak(b, x(0), x(1), x(2)); break;
-    case nir_op_fmulz: result = nir_fmul(b, x(0), x(1)); break;
+    case nir_op_fmulz: {                               // zero beside zero, also of infinity and NaN
+        nir_def *zero = nir_ior(b, nir_feq_imm(b, x(0), 0), nir_feq_imm(b, x(1), 0));
+        result = nir_bcsel(b, zero, nir_imm_float(b, 0), nir_fmul(b, x(0), x(1)));
+        break;
+    }
     case nir_op_ubfe: result = nir_ubitfield_extract(b, x(0), x(1), x(2)); break;
     case nir_op_ibfe: result = nir_ibitfield_extract(b, x(0), x(1), x(2)); break;
     case nir_op_ufind_msb_rev: {
@@ -150,6 +161,14 @@ bool useCommonOperations(nir_builder *b, nir_alu_instr *alu, void *) {
     default: return false;
     }
     nir_def_replace(&alu->def, result);
+    return true;
+}
+
+bool centrePosition(nir_builder *b, nir_intrinsic_instr *op, void *) {
+    if (op->intrinsic != nir_intrinsic_load_frag_coord) return false;
+    b->cursor = nir_after_instr(&op->instr);
+    nir_def *centre = nir_fadd_imm(b, nir_ffloor(b, nir_trim_vector(b, &op->def, 2)), 0.5);
+    nir_def_rewrite_uses_after(&op->def, nir_vec4(b, nir_channel(b, centre, 0), nir_channel(b, centre, 1), nir_channel(b, &op->def, 2), nir_channel(b, &op->def, 3)));
     return true;
 }
 
@@ -190,6 +209,7 @@ bool exchangeInMemory(nir_builder *b, nir_intrinsic_instr *op, void *data) {
         return nir_def_replace(&op->def, nir_vec(b, words, 4)), true;
     }
     case nir_intrinsic_quad_swap_horizontal: other = nir_ixor(b, thread, nir_imm_int(b, 1)); break;
+    case nir_intrinsic_quad_swap_vertical: other = nir_ixor(b, thread, nir_imm_int(b, 2)); break;
     case nir_intrinsic_shuffle_xor: other = nir_ixor(b, thread, op->src[1].ssa); break;
     case nir_intrinsic_shuffle_down: other = nir_iadd(b, first, nir_iand_imm(b, nir_iadd(b, lane, op->src[1].ssa), threads - 1)); break;
     case nir_intrinsic_shuffle_up: other = nir_iadd(b, first, nir_iand_imm(b, nir_isub(b, lane, op->src[1].ssa), threads - 1)); break;
@@ -223,6 +243,10 @@ nir_shader *loadOne(const void *bytes, size_t size, unsigned simdgroup) {
     nir_foreach_variable_with_modes(v, nir, nir_var_image)
         if (glsl_type_is_image(v->type)) v->data.descriptor_set = 1, v->data.binding = v->data.index;      // an attachment
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    if (BITSET_TEST(nir->info.system_values_read, SYSTEM_VALUE_SAMPLE_ID)) {               // the GPU sees it by itself, and keeps the position
+        nir->info.fs.uses_sample_shading = true;
+        nir_shader_intrinsics_pass(nir, centrePosition, nir_metadata_control_flow, nullptr);
+    }
     nir_validate_shader(nir, "after the heap became descriptor sets");
     if (simdgroup <= wave) compiler::splitWaves(nir, wave, simdgroup);         // as the GPU's are
     return nir;
@@ -467,6 +491,19 @@ EXPORT void gpu_dispatch(const void *nir, size_t size, const uint64_t constants[
     finish();
     vk.DestroyPipeline(device, pipeline, nullptr);
     ralloc_free(s);
+}
+
+// The words that each thread brings from other quads, wherever in the shader.
+EXPORT uint32_t gpu_words_between_quads(const void *nir, size_t size) {
+    nir_shader *s = load(nir, size, 32).at(0);
+    uint32_t words = 0;
+    nir_foreach_function_impl(impl, s)
+        nir_foreach_block(block, impl)
+            nir_foreach_instr(instruction, block)
+                if (instruction->type == nir_instr_type_intrinsic && nir_instr_as_intrinsic(instruction)->intrinsic == nir_intrinsic_shuffle_xor)
+                    words += DIV_ROUND_UP(nir_instr_def(instruction)->num_components * nir_instr_def(instruction)->bit_size, 32);
+    ralloc_free(s);
+    return words;
 }
 
 // What a draw needs beyond its shaders. Attachments keep what they hold; attribute n is read at offsets[n] of each vertex's data.

@@ -24,6 +24,8 @@ bool HostCallsIdle(unsigned timeout_ms);
 void HostShutdown(void);
 /* Total GpuDelayUs microseconds requested (the top half's AHB fence poll). */
 uint64_t HostDelayed(void);
+/* What GpuMemoryShort answers; false at first. */
+void HostMemoryShort(bool);
 /* Whether the last GpuAssertWait asked for an exact deadline. */
 bool HostLastExact(void);
 #endif

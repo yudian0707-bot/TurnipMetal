@@ -2,6 +2,7 @@
 // Memory the program owns, memory it lets go, and whether all of it comes back.
 #import "../Gpu.h"
 #import <IOSurface/IOSurface.h>
+#include <algorithm>
 #include <mach/mach.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -190,6 +191,24 @@ kernel void run(device uint *words [[buffer(0)]], uint at [[thread_position_in_g
             for (uint32_t i = 0; i < count; i++)
                 require(words[i] == (i ^ round * 77) * 5 + 1, @"round %u, word %u is %u, not %u", round, i, words[i], (i ^ round * 77) * 5 + 1);
         }
+    }
+}
+
+CASE("memory.used-again-is-zeroed") {
+    for (uint32_t round = 0; round < 8; round++) @autoreleasepool {
+        NSUInteger bytes;
+        @autoreleasepool {
+            id<MTLTexture> image = target(1024, 1024, MTLPixelFormatRGBA8Unorm);
+            bytes = image.allocatedSize;
+            submit(^(id<MTLCommandBuffer> commands) {
+                [[commands renderCommandEncoderWithDescriptor:passTo(image, MTLClearColorMake(1, 0.5, 1, 1))] endEncoding];
+            });
+        }
+        id<MTLBuffer> next = [device newBufferWithLength:bytes options:MTLResourceStorageModePrivate];
+        const std::vector<uint8_t> seen = copiedByGpu(next);
+        const size_t old = std::ranges::count_if(seen, [](uint8_t byte) { return byte != 0; });
+        expect(!old, @"round %u: %zu bytes of a new buffer hold what was there before", round, old);
+        blit(^(id<MTLBlitCommandEncoder> encoder) { [encoder fillBuffer:next range:NSMakeRange(0, bytes) value:0xff]; });
     }
 }
 

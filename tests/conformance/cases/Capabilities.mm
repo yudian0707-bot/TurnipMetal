@@ -395,6 +395,13 @@ CASE("capability.counters-out-of-range") {
     });
 }
 
+@protocol TileLimits                                   // the validation layer holds a program to these
+- (NSUInteger)maxTileBuffers;
+- (NSUInteger)maxTileTextures;
+- (NSUInteger)maxTileSamplers;
+- (NSUInteger)maxTileInlineDataSize;
+@end
+
 CASE("capability.tile-pipelines") {
     id<MTLLibrary> functions = library(@R"metal(
 struct Pixel { float4 color [[color(0)]]; };
@@ -413,6 +420,10 @@ kernel void run(imageblock<Pixel, imageblock_layout_implicit> pixels, ushort2 at
                                                                                   error:&error];
     if (!state && ![device supportsFamily:MTLGPUFamilyApple4]) expectRefusal(@"the family Apple4", state, error);
     require(state, @"no tile pipeline: %@", error.localizedDescription);
+    const id<TileLimits> limits = (id<TileLimits>)device;
+    expect(limits.maxTileBuffers == 31 && limits.maxTileTextures == 128 && limits.maxTileSamplers == 16 && limits.maxTileInlineDataSize == 4096,
+           @"a tile function has %lu buffers, %lu textures, %lu samplers and %lu bytes", limits.maxTileBuffers, limits.maxTileTextures,
+           limits.maxTileSamplers, limits.maxTileInlineDataSize);
     id<MTLTexture> image = target(32, 32, MTLPixelFormatRGBA16Float);
     render(passTo(image, MTLClearColorMake(1, 2, 3, 4)), ^(id<MTLRenderCommandEncoder> encoder) {
         [encoder setRenderPipelineState:state];

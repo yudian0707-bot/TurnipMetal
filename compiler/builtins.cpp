@@ -114,10 +114,14 @@ nir_def *hyperbolicSine(nir_builder *b, nir_def *x, nir_def *e) {
 }
 nir_def *hyperbolicCosine(nir_builder *b, nir_def *e) { return nir_fmul_imm(b, nir_fadd(b, e, nir_frcp(b, e)), 0.5); }
 nir_def *hyperbolicTangent(nir_builder *b, nir_def *x) {
-    const double one = x->bit_size == 16 ? 5 : 9;      // where the result rounds to it
-    nir_def *bounded = nir_fclamp(b, x, like(b, x, -one), like(b, x, one)), *e = exponential(b, nir_fmul_imm(b, bounded, 2));
-    nir_def *far = nir_fdiv(b, nir_fadd_imm(b, e, -1), nir_fadd_imm(b, e, 1));
-    return nearZero(b, x, 0.25, {62.0 / 2835, -17.0 / 315, 2.0 / 15, -1.0 / 3, 1}, far);
+    if (x->bit_size == 16) return nir_f2f16_rtne(b, hyperbolicTangent(b, nir_f2f32(b, x)));
+    // exp(-2|x|) stays in [0, 1] even at infinity. Clamping x loses NaNs.
+    nir_def *e = nir_fexp2(b, nir_fmul_imm(b, nir_fabs(b, x), -2 * M_LOG2E));
+    nir_def *inverse = nir_frcp(b, nir_fadd_imm(b, e, 1));
+    nir_def *far = nir_copysign(b, nir_fadd_imm(b, nir_fmul_imm(b, inverse, 2), -1), x);
+    // Below a = atanh(1/2), 2/(1+e) - 1 loses precision. Interpolate tanh(sqrt(t))/sqrt(t)
+    // at t = a²(1 + cos(kπ/4))/2 for k = 0..4, including its limit 1 at zero.
+    return nearZero(b, x, std::atanh(0.5), {0.01633554389, -0.05263615314, 0.13320690446, -0.33332990344, 1}, far);
 }
 nir_def *inverseHyperbolicTangent(nir_builder *b, nir_def *x) {
     nir_def *far = nir_fmul_imm(b, logarithm(b, nir_fdiv(b, nir_fadd_imm(b, x, 1), nir_fsub_imm(b, 1, x))), 0.5);
@@ -161,6 +165,11 @@ nir_def *angle(nir_builder *b, nir_def *y, nir_def *x, bool limits = false) {
 nir_def *roundAway(nir_builder *b, nir_def *x) {
     nir_def *whole = nir_ftrunc(b, x), *up = nir_fge_imm(b, nir_fabs(b, nir_fsub(b, x, whole)), 0.5);
     return nir_bcsel(b, up, nir_fadd(b, whole, nir_copysign(b, like(b, x, 1), x)), whole);
+}
+nir_def *nextAfter(nir_builder *b, nir_def *x, nir_def *y) {
+    // Mesa returns x on equality. Metal takes the sign of y for opposite zeros.
+    nir_def *zero = like(b, x, 0), *both = nir_iand(b, nir_feq(b, x, zero), nir_feq(b, y, zero));
+    return nir_bcsel(b, both, nir_copysign(b, zero, y), nir_nextafter(b, x, y));
 }
 // Of x half turns. The reduction to a quarter turn is exact, so whole and half values come out exact too.
 nir_def *withinTurn(nir_builder *b, nir_def *x) { return nir_fsub(b, x, nir_fmul_imm(b, nir_fround_even(b, nir_fmul_imm(b, x, 0.5)), 2)); }
@@ -215,12 +224,12 @@ nir_def *inverseHyperbolicCosine(nir_builder *b, nir_def *x) {
     return logarithmOfOneAnd(b, nir_fadd(b, more, nir_fmul(b, nir_fsqrt(b, more), nir_fsqrt(b, nir_fadd_imm(b, x, 1)))));
 }
 nir_def *exponentialLessOne(nir_builder *b, nir_def *x) {
+    if (x->bit_size == 16) return nir_f2f16_rtne(b, exponentialLessOne(b, nir_f2f32(b, x)));
     return nir_fmul(b, hyperbolicTangent(b, nir_fmul_imm(b, x, 0.5)), nir_fadd_imm(b, exponential(b, x), 1));
 }
 nir_def *exponentOf(nir_builder *b, nir_def *x) {
     return nir_bcsel(b, nir_feq_imm(b, x, 0), like(b, x, -INFINITY), nir_i2fN(b, nir_iadd_imm(b, nir_frexp_exp(b, x), -1), x->bit_size));
 }
-nir_def *remainder(nir_builder *b, nir_def *x, nir_def *y) { return nir_fsub(b, x, nir_fmul(b, y, nir_fround_even(b, nir_fdiv(b, x, y)))); }
 nir_def *median(nir_builder *b, nir_def **x, nir_def *(*least)(nir_builder *, nir_def *, nir_def *), nir_def *(*greatest)(nir_builder *, nir_def *, nir_def *)) {
     return greatest(b, least(b, greatest(b, x[0], x[1]), x[2]), least(b, x[0], x[1]));
 }
@@ -416,20 +425,20 @@ mesa_scope memoryScope(uint64_t scope) {
 }
 
 // The operands are flags and scope, with the memory order between them since AIR 2.9; scope 4 is the simdgroup.
-// OpenCL hands on its own flags, with global and local memory the other way round and not always constant: it gets all memories.
+// OpenCL hands on its own flags, with global and local memory the other way round: it gets all memories. Its functions take what they hand on
+// as arguments too, so what is not constant here counts as the widest.
 Value barrier(const Call &c) {
     const bool ordered = c.count() == 3;
-    const uint64_t scope = c.immediate(ordered ? 2 : 1);
-    const bool simdgroup = ordered ? c.name.starts_with("simdgroup") : scope == 4;
-    auto modes = memories(c, ordered ? c.immediate(0) : 1 | 2 | 4);
-    nir_barrier(c.b(), .execution_scope = simdgroup ? SCOPE_SUBGROUP : SCOPE_WORKGROUP, .memory_scope = modes ? memoryScope(scope) : SCOPE_NONE,
+    const auto scope = c.constant(ordered ? 2 : 1);
+    const bool simdgroup = c.name.starts_with("simdgroup") || (!ordered && scope == 4);
+    auto modes = memories(c, ordered ? c.constant(0).value_or(1 | 2 | 4) : 1 | 2 | 4);
+    nir_barrier(c.b(), .execution_scope = simdgroup ? SCOPE_SUBGROUP : SCOPE_WORKGROUP, .memory_scope = modes ? memoryScope(scope.value_or(2)) : SCOPE_NONE,
                 .memory_semantics = modes ? NIR_MEMORY_ACQ_REL : nir_memory_semantics(0), .memory_modes = modes);
     return {};
 }
 Value fence(const Call &c) {
-    auto *flags = dyn_cast<llvm::ConstantInt>(c.operand(0));                // OpenCL's may be a variable here too
-    if (auto modes = memories(c, flags ? flags->getZExtValue() : 1 | 2 | 4); modes && c.immediate(1))
-        nir_barrier(c.b(), .execution_scope = SCOPE_NONE, .memory_scope = memoryScope(c.immediate(2)), .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = modes);
+    if (auto modes = memories(c, c.constant(0).value_or(1 | 2 | 4)); modes && c.constant(1).value_or(1))
+        nir_barrier(c.b(), .execution_scope = SCOPE_NONE, .memory_scope = memoryScope(c.constant(2).value_or(2)), .memory_semantics = NIR_MEMORY_ACQ_REL, .memory_modes = modes);
     return {};
 }
 Value fenceTexture(const Call &c) {
@@ -519,6 +528,7 @@ Value fillMemory(const Call &c) {
 Value nothing(const Call &) { return {}; }
 Value first(const Call &c) { return c.t.get(c.operand(0)); }
 Value zeroOf(const Call &c) { return c.t.zero(c.call.getType()); }
+Value sampleCount(const Call &c) { return {nir_imm_intN_t(c.b(), std::max<unsigned>(c.t.key.samples, 1), c.t.zero(c.call.getType()).def->bit_size)}; }
 Value isZero(const Call &c) { return {nir_ieq_imm(c.b(), c.def(0), 0)}; }
 Value isNullTexture(const Call &c) { return {nir_ieq_imm(c.b(), c.t.heapSlot(c.operand(0)), 0)}; }
 Value discard(const Call &c) { return nir_demote(c.b()), Value{}; }
@@ -617,12 +627,13 @@ using Emit = Value (*)(const Call &);
 // Of NaN and a number they choose the number, also with fast math: shaders clamp what pow() makes of a negative number.
 #define N(expression) A((Math(b, nir_fp_preserve_nan), expression))
 #define M(expression) arithmetic<[](nir_builder *b, nir_def **x) -> nir_def * { return (void)b, expression; }, true>
+#define R(function) [](const Call &c) -> Value { return {function(c.t, c.def(0), c.def(1))}; }
 #define S(attribute) [](const Call &c) -> Value { return system(c, attribute); }
 
 // Those of 32-bit floats, by name without type, that differ from their fast_ form.
 const std::unordered_map<std::string_view, Emit> &preciseTable() {
     static const std::unordered_map<std::string_view, Emit> entries = {
-        {"sqrt", A(precise::squareRoot(b, x[0]))}, {"fmod", A(precise::remainder(b, x[0], x[1]))},
+        {"sqrt", A(precise::squareRoot(b, x[0]))}, {"fmod", R(precise::remainder)}, {"remainder", R(precise::nearestRemainder)},
         {"exp", A(precise::exponential(b, x[0]))}, {"exp10", A(precise::powerOfTen(b, x[0]))},
         {"sinh", A(hyperbolicSine(b, x[0], precise::exponential(b, nir_fabs(b, x[0]))))}, {"cosh", A(hyperbolicCosine(b, precise::exponential(b, nir_fabs(b, x[0]))))},
         {"pow", A(power(b, x[0], x[1], precise::powerOfMagnitude(b, x[0], x[1])))}, {"powr", A(precise::powerOfMagnitude(b, x[0], x[1]))},
@@ -656,6 +667,7 @@ const std::unordered_map<std::string_view, Emit> &table() {
         {"acosh", A(inverseHyperbolicCosine(b, x[0]))}, {"atanh", A(inverseHyperbolicTangent(b, x[0]))},
         {"pow", A(power(b, x[0], x[1], nir_fpow(b, nir_fabs(b, x[0]), x[1])))}, {"powr", A(nir_fpow(b, x[0], x[1]))},
         {"fmod", [](const Call &c) -> Value { return {fmod(c.b(), c.def(0), c.def(1), c.call.getType())}; }},
+        {"nextafter", A(nextAfter(b, x[0], x[1]))},
         {"fdim", A(nir_fmax(b, nir_fsub(b, x[0], x[1]), like(b, x[0], 0)))}, {"copysign", A(nir_copysign(b, x[0], x[1]))}, {"ldexp", A(nir_ldexp(b, x[0], x[1]))},
         {"fmin", N(nir_fmin(b, x[0], x[1]))}, {"fmax", N(nir_fmax(b, x[0], x[1]))}, {"minnum", N(nir_fmin(b, x[0], x[1]))}, {"maxnum", N(nir_fmax(b, x[0], x[1]))},
         {"fmin3", N(nir_fmin(b, nir_fmin(b, x[0], x[1]), x[2]))}, {"fmax3", N(nir_fmax(b, nir_fmax(b, x[0], x[1]), x[2]))},
@@ -663,7 +675,7 @@ const std::unordered_map<std::string_view, Emit> &table() {
         {"fma", A(nir_ffma_weak(b, x[0], x[1], x[2]))}, {"fmuladd", A(nir_ffma_weak(b, x[0], x[1], x[2]))}, {"dot", A(nir_fdot(b, x[0], x[1]))},
         {"sincos", sineAndCosine}, {"frexp", fractionAndExponent},
         {"mad", A(nir_ffma_weak(b, x[0], x[1], x[2]))}, {"hypot", A(hypotenuse(b, x[0], x[1]))}, {"cbrt", A(nir_copysign(b, nir_fpow(b, nir_fabs(b, x[0]), like(b, x[0], 1.0 / 3)), x[0]))},
-        {"pown", A(integralPower(b, x[0], x[1]))}, {"rootn", A(root(b, x[0], x[1]))}, {"remainder", A(remainder(b, x[0], x[1]))},
+        {"pown", A(integralPower(b, x[0], x[1]))}, {"rootn", A(root(b, x[0], x[1]))}, {"remainder", A(nir_fsub(b, x[0], nir_fmul(b, x[1], nir_fround_even(b, nir_fdiv(b, x[0], x[1])))))},
         {"log1p", A(logarithmOfOneAnd(b, x[0]))}, {"expm1", A(exponentialLessOne(b, x[0]))}, {"logb", A(exponentOf(b, x[0]))},
         {"asinpi", A(nir_fmul_imm(b, arcsine(b, x[0]), M_1_PI))}, {"acospi", A(nir_fmul_imm(b, arccosine(b, x[0]), M_1_PI))},
         {"atanpi", A(nir_fmul_imm(b, angle(b, x[0], like(b, x[0], 1)), M_1_PI))}, {"atan2pi", A(nir_fmul_imm(b, angle(b, x[0], x[1]), M_1_PI))},
@@ -760,11 +772,11 @@ const std::unordered_map<std::string_view, Emit> &table() {
         // rate maps, which squeeze nothing: AdrenoRateMap
         {"map_screen_to_physical_coordinates", A(x[0])}, {"map_physical_to_screen_coordinates", A(x[0])},
 
-        // tile functions, whose passes have one sample a pixel
+        // tile functions
         {"load.implicit_imageblock", loadImageblock}, {"store.implicit_imageblock", storeImageblock}, {"store.implicit_imageblock.mask", storeImageblock},
         {"imageblock_data", imageblockData}, {"get_imageblock_width", imageblockSize}, {"get_imageblock_height", imageblockSize},
-        {"get_imageblock_num_samples", A(nir_imm_int(b, 1))}, {"get_imageblock_num_colors", A(nir_imm_int(b, 1))},
-        {"get_color_coverage_mask", A(nir_b2i32(b, nir_ieq_imm(b, x[1], 0)))},
+        {"get_imageblock_samples", sampleCount}, {"get_imageblock_num_colors", sampleCount},
+        {"get_color_coverage_mask", A(nir_ishl(b, nir_imm_intN_t(b, 1, x[1]->bit_size), nir_u2u32(b, x[1])))},
 
         // memory
         {"wg.barrier", barrier}, {"simdgroup.barrier", barrier}, {"atomic.fence", fence},
@@ -830,6 +842,7 @@ const std::unordered_map<std::string_view, Emit> &table() {
 #undef A
 #undef N
 #undef M
+#undef R
 #undef S
 
 // Families whose names go on with a shape, tried in order when the table has no entry.

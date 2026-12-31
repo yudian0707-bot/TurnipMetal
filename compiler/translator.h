@@ -81,7 +81,7 @@ struct MeshPart {
 
 struct Translation {
     std::vector<nir_shader *> stages;                  // the caller frees them with ralloc_free
-    nir_shader *vertices = nullptr;                    // of a mesh function: draws what it made
+    std::vector<nir_shader *> drawing;                 // of a mesh or tile function: draws what it made
     shader::CompiledStage stage;                       // all but codeBytes and threadExecutionWidth
 };
 
@@ -134,6 +134,7 @@ public:
     nir_def *bufferWords(uint32_t offset, unsigned words);
     nir_def *systemValue(llvm::StringRef kind);        // null when no such kind exists in this stage
     nir_def *attachment(unsigned index, llvm::Type *);
+    nir_def *ownTexel(unsigned attachment, nir_alu_type);                 // of 32 bits, as the hardware reads it
     nir_alu_type numberOf(unsigned attachment, const llvm::Type *) const;                       // without its size
     nir_def *encoded(unsigned attachment, nir_def *color);                // as the attachment holds it, see shader::ColorCode
     nir_def *decoded(unsigned attachment, nir_def *texel);
@@ -162,6 +163,9 @@ public:
     nir_def *pixel();                                  // of the pass, a fragment's own
     nir_def *tile();                                   // of the pass, that the function runs in
     nir_def *tileMemory(nir_def *offset);              // the address of threadgroup memory that the tile keeps
+    nir_def *ofPixel(uint32_t array, nir_def *at, nir_def *bytes);        // the address of a pixel's part of what the pass has for all, at that offset
+    pipe_format drawnFormat(unsigned attachment) const;
+    unsigned wordsBefore(unsigned attachment) const;   // in a sample of shader::Tiles::colors
 
     // mesh.cpp
     void launch(nir_def *threadgroups);
@@ -218,7 +222,9 @@ private:
     Value slots(const Input &, llvm::Type *, unsigned index);
     nir_def *boundMemory(unsigned index);
     void readCommandGrids();
-    void placeTiles();                                 // imageblock.cpp
+    void findDrawn();                                  // imageblock.cpp
+    std::vector<nir_shader *> drawing(const nir_shader_compiler_options *);
+    void placeTiles();
     void eachOfPixel(const Item &, llvm::Type *, llvm::function_ref<void(unsigned member, llvm::Type *, nir_deref_instr *)>);
     void placeView();
     uint32_t recordOffset(const Input &, unsigned index);
@@ -245,6 +251,8 @@ private:
     void beginThreadgroup();
     void endMesh();
     nir_shader *meshVertices(const nir_shader_compiler_options *);
+    void begin(mesa_shader_stage, const nir_shader_compiler_options *);  // one more shader, once the function's own is done
+    nir_shader *end();
 
     const llvm::Module &module;
     nir_shader *shader = nullptr;

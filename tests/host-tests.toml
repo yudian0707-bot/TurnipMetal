@@ -106,6 +106,14 @@ c++ -std=c++20 -Wall -Wextra -Werror -pthread -fsanitize=address,undefined -fno-
 '''
 
 [[test]]
+name = "residency"
+paths = ["driver/StagedSet.h", "tests/residency.cpp"]
+run = '''
+c++ -std=c++20 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all tests/residency.cpp -o "$OUT/t"
+"$OUT/t"
+'''
+
+[[test]]
 name = "notifications"
 paths = ["driver/Notifications.h", "tests/notifications.cpp"]
 run = '''

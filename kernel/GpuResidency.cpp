@@ -20,13 +20,18 @@ uint64_t GpuDevice::keptLocked() const
 }
 IOReturn GpuDevice::charge(uint64_t bytes,bool render_server)
 {
-    for(bool swept=false;;swept=true) {
+    for(bool last=false;;) {
+        bool enough;                                   /* the idle surfaces' pages would be */
         {
             GpuHeld held(lock_);
-            if(wired_+bytes+(render_server?0:keptLocked())<=config_.info.budget_bytes) {wired_+=bytes;return kIOReturnSuccess;}
+            const uint64_t all=wired_+bytes+(render_server?0:keptLocked()),budget=config_.info.budget_bytes;
+            if(all<=budget) {wired_+=bytes;return kIOReturnSuccess;}
+            uint64_t idle=0;
+            for(const GpuSurfaceList &list:idle_)for(const GpuSurface *s=list.first;s;s=s->next_listed)idle+=s->memory.bytes();
+            enough=all-idle<=budget;
         }
-        if(swept)return kIOReturnNoResources;
-        sweep();                                       /* what was closed a moment ago may be all that is missing */
+        if(last)return kIOReturnNoResources;
+        last=!giveBack(enough);                        /* what was closed a moment ago may be all that is missing */
     }
 }
 void GpuDevice::refund(uint64_t bytes)
@@ -40,6 +45,7 @@ GpuBuffer *GpuDevice::newBuffer(GpuConnection *c)
     if(!b)return nullptr;
     b->owner=c;b->range.owner=c->id;
     GpuHeld held(lock_);
+    b->since=c->submitted;
     ++c->references;
     return b;
 }
@@ -79,7 +85,7 @@ void GpuDevice::assign(GpuBuffer *sparse,const GpuBindRange &range,GpuBuffer *me
         if(memory)++memory->bindings;
         if(!before || --before->bindings)continue;
         GpuHeld held(lock_);
-        if(before->closed)whenIdleLocked(before);
+        if(before->closed)whenIdleLocked(before,before->owner->last);
     }
 }
 void GpuDevice::rebind()
@@ -166,13 +172,12 @@ IOReturn GpuDevice::createBo(GpuConnection *c,void *task,const GpuBoCreate &requ
     }
     return status;
 }
-void GpuDevice::whenIdleLocked(GpuBuffer *b)
+/* last: the newest unfinished job that could use it. When that is done the next older one takes over, down to the first since the buffer
+ * was made: a queue that waits for long holds up nothing that is younger than its jobs. */
+void GpuDevice::whenIdleLocked(GpuBuffer *b,GpuJob *last)
 {
-    GpuConnection *c=b->owner;
-    b->after=c->submitted;
-    if(b->queued)return;
-    b->queued=true;b->next=nullptr;
-    *c->idle_last=b;c->idle_last=&b->next;
+    if(b->idle_at)b->unlinkIdle();
+    b->linkIdle(last && last->serial>b->since?last->idle:b->owner->idle);
 }
 IOReturn GpuDevice::setBoState(GpuConnection *c,const GpuBoState &request,uint32_t *before)
 {
@@ -198,7 +203,7 @@ IOReturn GpuDevice::setBoState(GpuConnection *c,const GpuBoState &request,uint32
             else {
                 *before=uint32_t(b->wanted);
                 b->wanted=state;
-                if(state!=GpuPurge::Keep && b->applied==GpuPurge::Keep)whenIdleLocked(b);
+                if(state!=GpuPurge::Keep && b->applied==GpuPurge::Keep)whenIdleLocked(b,c->last);
             }
         }
         if(missing || !b || b->applied==GpuPurge::Keep)continue;
@@ -220,19 +225,22 @@ IOReturn GpuDevice::setBoState(GpuConnection *c,const GpuBoState &request,uint32
 
 IOReturn GpuDevice::importSurface(GpuConnection *c,void *task,uint32_t id,GpuBoCreated *out)
 {
-    const GpuServices &services=config_.services;
     void *surface=nullptr;
     IOMemoryDescriptor *memory=nullptr;
     uint64_t offset=0,bytes=0;
-    if(!services.surface(task,id,&surface,&memory,&offset,&bytes))return kIOReturnNotFound;
+    if(!config_.services.surface(task,id,&surface,&memory,&offset,&bytes))return kIOReturnNotFound;
+    return useSurface(c,surface,memory,offset,bytes,out);
+}
+IOReturn GpuDevice::useSurface(GpuConnection *c,void *surface,IOMemoryDescriptor *memory,uint64_t offset,uint64_t bytes,GpuBoCreated *out)
+{
+    const GpuServices &services=config_.services;
     void *const watch=services.surface_watch(surface);  /* the surface's own for this device, however often it is imported */
     if(!watch) {services.surface_done(surface,nullptr);return kIOReturnNoMemory;}
     const uint64_t into=offset%GpuPageSize;
     IOReturn status=kIOReturnSuccess;
     {
         GpuHeld held(lock_);
-        GpuSurface *s=surfaces_;
-        while(s && s->surface!=surface)s=s->next;
+        GpuSurface *s=surfaceLocked(surface);
         if(!s && !(s=new GpuSurface))status=kIOReturnNoMemory;
         if(!status && !s->surface) {
             status=s->memory.import(memory,offset-into,pageUp(into+bytes),config_.output_bits);
@@ -256,13 +264,25 @@ IOReturn GpuDevice::importSurface(GpuConnection *c,void *task,uint32_t id,GpuBoC
 void GpuDevice::askLocked(GpuSurface *s,bool render_server)
 {
     if(s->pages==GpuSurfacePages::Wired)return;
-    s->for_render_server|=render_server;
+    if(render_server && !s->for_render_server) {
+        s->for_render_server=true;
+        if(s->listed_at) {asked_[false].remove(s);asked_[true].add(s);}
+    }
     if(s->pages!=GpuSurfacePages::Cold)return;
     s->pages=GpuSurfacePages::Asked;++s->jobs;
     s->asked=GpuNow();
-    s->next_asked=nullptr;
-    *asked_last_=s;asked_last_=&s->next_asked;
+    asked_[s->for_render_server].add(s);
     GpuCallEnter(worker_);
+}
+void GpuDevice::useLocked(GpuSurface *s)
+{
+    if(!s->jobs++ && s->listed_at)idle_[s->purgeable].remove(s);
+}
+void GpuDevice::leaveLocked(GpuSurface *s)
+{
+    if(--s->jobs)return;
+    s->idle_since=ticks_;
+    if(s->pages==GpuSurfacePages::Wired)idle_[s->purgeable].add(s);
 }
 void GpuDevice::work()
 {
@@ -271,8 +291,9 @@ void GpuDevice::work()
         bool render_server;
         {
             GpuHeld held(lock_);
-            if(!(s=asked_))break;
-            if(!(asked_=s->next_asked))asked_last_=&asked_;
+            GpuSurfaceList &list=asked_[asked_[true].first!=nullptr];   /* the screen waits for the render server */
+            if(!(s=list.first))break;
+            list.remove(s);
             render_server=s->for_render_server;
         }
         IOReturn status=charge(s->memory.bytes(),render_server);
@@ -296,7 +317,7 @@ void GpuDevice::work()
             }
             const auto took=uint32_t(GpuAbsToNs(GpuNow()-s->asked)/1000);
             if(arrivals_.add(took))arrivals_.longest=took;
-            if(!--s->jobs)s->idle_since=ticks_;
+            leaveLocked(s);
         }
         drive();
     }
@@ -332,13 +353,27 @@ IOReturn GpuDevice::waitMoment(const GpuMoment &moment,uint64_t deadline,GpuRun 
     if(!status && scheduler_.ran(moment,&last) && last.done>run->done)*run=last;
     return status;
 }
+GpuSurface *GpuDevice::surfaceLocked(const void *surface) const
+{
+    GpuSurface *s=surfaces_;
+    while(s && s->surface!=surface && s->watch!=surface)s=s->next;
+    return s;
+}
+void GpuDevice::surfacePurgeable(const void *watch,bool purgeable)
+{
+    GpuHeld held(lock_);
+    GpuSurface *s=surfaceLocked(watch);
+    if(!s || s->purgeable==purgeable)return;
+    useLocked(s);
+    s->purgeable=purgeable;
+    leaveLocked(s);
+}
 IOReturn GpuDevice::waitSurface(const void *surface,uint64_t deadline,GpuRun *run)
 {
     GpuMoment written;
     {
         GpuHeld held(lock_);
-        const GpuSurface *s=surfaces_;
-        while(s && s->surface!=surface && s->watch!=surface)s=s->next;
+        const GpuSurface *s=surfaceLocked(surface);
         if(!s || !s->written.timeline)return kIOReturnSuccess;
         written=s->written;written.timeline->retain();
     }
@@ -375,43 +410,49 @@ bool GpuDevice::anyWriting()
 
 /* ---- giving back */
 
-/* One buffer or surface; false when nothing is left. A program that waits for pages_ gets its turn in between. */
-bool GpuDevice::giveBack()
+/* One buffer or surface; false when nothing is left. A program that waits for pages_ gets its turn in between.
+ * To wire a large surface again takes milliseconds, so one that no job names keeps its pages while there is memory. It gives them back after
+ * a whole tick when its owner made it purgeable or the system is short of memory, and at once when needed says that others need the bytes. */
+bool GpuDevice::giveBack(bool needed)
 {
     GpuHeld pages(pages_);
     GpuBuffer *b=nullptr;
     GpuSurface *gone=nullptr,*cold=nullptr;
+    bool closed=false;                                 /* else its program may still close it, which brings it back here */
     {
         GpuHeld held(lock_);
-        for(GpuConnection *c=connections_;c && !b;c=c->next)if(c->idle && c->idle->after<=doneUpTo(c)) {
-            b=c->idle;
-            c->idle=b->next;
-            if(!c->idle)c->idle_last=&c->idle;
-            b->queued=false;
-        }
+        for(GpuConnection *c=connections_;c && !b;c=c->next)b=c->idle;
+        if(b) {b->unlinkIdle();closed=b->closed;}
         if(!b)for(GpuSurface **at=&surfaces_;*at;at=&(*at)->next) {
             GpuSurface *s=*at;
-            if(s->jobs)continue;
-            if(!s->handles) {gone=s;*at=s->next;break;}
-            if(s->pages==GpuSurfacePages::Wired && ticks_-s->idle_since>=IdleTicks) {cold=s;s->pages=GpuSurfacePages::Leaving;s->jobs=1;break;}
+            if(s->jobs || s->handles)continue;
+            gone=s;*at=s->next;
+            useLocked(s);
+            break;
+        }
+        if(!b && !gone) {
+            const auto due=[&](GpuSurface *s) {return s && (needed || ticks_-s->idle_since>=IdleTicks);};
+            GpuSurface *const purgeable=idle_[true].first,*const oldest=idle_[false].first;
+            cold=due(purgeable)?purgeable:due(oldest) && (needed || GpuMemoryShort())?oldest:nullptr;
+            if(cold) {useLocked(cold);cold->pages=GpuSurfacePages::Leaving;}
         }
     }
     if(b) {
-        if(b->closed) {if(!b->bindings)destroy(b);}    /* else assign() brings it back */
+        if(closed) {if(!b->bindings)destroy(b);}       /* else assign() brings it back */
         else if(b->wanted!=GpuPurge::Keep && b->applied==GpuPurge::Keep) {unback(b);b->memory.purge(b->wanted);b->applied=b->wanted;}
     } else if(gone)destroy(gone);
     else if(cold) {
         unpin(cold);
         GpuHeld held(lock_);
         cold->pages=GpuSurfacePages::Cold;
-        if(--cold->jobs)askLocked(cold,false);         /* a job came meanwhile */
-        else cold->idle_since=ticks_;
+        leaveLocked(cold);
+        if(cold->jobs)askLocked(cold,false);           /* a job came meanwhile */
     }
     return b || gone || cold;
 }
 void GpuDevice::sweep()
 {
-    while(giveBack()) {}
+    while(giveBack(false)) {}
     bury();
 }
 void GpuDevice::tick()
@@ -423,7 +464,7 @@ void GpuDevice::tick()
 void GpuDevice::sweepCall(void *self,void *)
 {
     auto *device=static_cast<GpuDevice *>(self);
-    if(device->scheduler_.complete())device->retired();
+    device->retired();                                 /* place() may already have seen the fence */
     device->probe();
     device->sweep();
 }

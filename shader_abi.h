@@ -60,6 +60,7 @@ struct CompileKey {                                    // and after it the files
     uint32_t deeperCalls : 7;      // how many calls through a table there may be inside of one, one behind the other
     uint32_t colorCodes : 24;      // fragment, tile function: a ColorCode of three bits per colour attachment
     Tessellation tessellation;     // vertex
+    VkFormat drawnFormats[8];      // tile function: of the colour attachments that compute functions cannot write, see Tiles; never of sRGB
     uint64_t codedTextures;        // fragment, compute: the textures of index 0 to 63 that TextureCodes describes
     uint32_t varyings[32];         // vertex, mesh: CompiledStage::varyings of the fragment function
 
@@ -125,14 +126,18 @@ struct Grid {
 // A render pass has one of these if functions reach into its tiles. Each tile is a threadgroup of its tile functions. The GPU renders some at
 // a time, and keeps the first part up to date: an indirect dispatch for those, and the place of the first one in the pass. What fragment and
 // tile functions share is in memory for all tiles at once: imageblocks with an explicit layout, row by row, and each tile's threadgroup memory.
+// So is what a tile function writes to attachments that compute functions cannot, which are those of several samples and of 16 bits for more
+// than two components: a draw behind it puts the texels there. Bit n of byte s of a pixel says that there is one for sample s of attachment n,
+// and all are zero between a tile function with its draw and the next.
 struct Tiles {
     uint32_t threadgroups[3], unused;
     uint32_t first[2];
     uint32_t size[2];              // of a tile, in pixels
     uint32_t count[2];             // in the whole pass
     uint32_t pixelBytes, tileBytes;                    // of the two
-    uint64_t imageblocks, threadgroupMemory;
+    uint64_t imageblocks, threadgroupMemory, colorsWritten, colors;
 };
+constexpr uint32_t colorsWrittenBytes(uint32_t samples) { return samples > 4 ? 8 : 4; }        // of a pixel
 struct PassArguments {
     uint64_t tiles;                // the address of the pass's Tiles
     uint32_t threads[2];           // tile functions: in each tile
@@ -508,21 +513,23 @@ struct CompiledStage {
     uint32_t constantSamplers;
     SamplerState constantSampler[16];
     uint32_t threadgroupBytes;                         // compute: threadgroup memory the function itself declares
-    uint32_t imageblockBytes;                          // compute, fragment: a pixel of its imageblock, if that has an explicit layout
+    uint32_t imageblockBytes;                          // compute, fragment: a sample of its imageblock, if that has an explicit layout
     uint16_t threads[3];                               // compute: the size the function or the key requires, or zero
     uint16_t threadExecutionWidth, maxTotalThreads;
     uint8_t readsAttachments;                          // fragment: colour attachments it reads
     uint8_t writesAttachments;
+    uint8_t drawsAttachments;                          // tile functions: those that take another draw, see Tiles
     bool ordered;                                      // fragment: overlapping ones take turns, for memory in a raster order group
     bool testsFirst;                                   // fragment: only those that pass the depth and stencil tests may write memory
     uint8_t corners;                                   // mesh: of a primitive
     bool sharesVertices;                               // mesh: see MeshDraw
     bool copiesDraws;                                  // compute: in indirect command buffers
     uint32_t meshBytes;                                // object: of the payload it declares; mesh: the most that a threadgroup makes
+    uint32_t colorBytes;                               // tile functions: a pixel of Tiles::colors
     uint32_t vertexAttributes, floatAttributes;        // vertex: attribute indices it fetches, and those of floating point
     uint32_t varyings[32];                             // fragment, of OpenGL: hashes of its inputs' names, by location; and vertexNumbers
     // Vertex, then tessellation control and evaluation. Of a kernel, its code; and if the key says so, that which takes commands. Of a mesh
-    // function, its code and that of the vertex function that draws what it makes.
+    // function, its code and that of the vertex function that draws what it makes; and of a tile function, those of its draw.
     uint32_t codeBytes[3];
 };
 

@@ -173,6 +173,23 @@ kernel void run(device uint4 *out [[buffer(0)]]) { *out = uint4(shared(1), share
     expectOutput(@"linked", outputOf(state), {9, 16, 0, 0});
 }
 
+CASE("function.guarded-call") {
+    id<MTLComputePipelineState> state = kernel(@R"metal(
+static __attribute__((noinline)) float reflectOnce(float x) {
+    if (x < 0.0f) return -reflectOnce(-x);
+    return x + 1.0f;
+}
+kernel void run(device uint *out [[buffer(0)]], constant float *input [[buffer(1)]]) {
+    for (uint i = 0; i < 4; ++i) out[i] = uint(8.0f + reflectOnce(input[i]));
+}
+)metal");
+    auto got = outputOf(state, ^(id<MTLComputeCommandEncoder> encoder) {
+        float input[] = {-5, -0.0f, 0, 2};
+        [encoder setBytes:input length:sizeof(input) atIndex:1];
+    });
+    expectOutput(@"reflection across zero", got, {2, 9, 9, 11});
+}
+
 CASE("function.empty-assembly") {
     // What Chromium writes into its loops.
     expectOutput(@"a loop with an empty statement", outputOf(kernel(@R"metal(

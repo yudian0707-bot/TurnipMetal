@@ -3,7 +3,13 @@
 // reach the attachments there.
 #include "builtins.h"
 
+#include "compiler/nir/nir_format_convert.h"
+#include "util/format/u_format.h"
+#include "vk_format.h"
+
 namespace compiler {
+
+using llvm::dyn_cast;
 
 static nir_def *loadTiles(nir_builder *b, shader::Stage stage, const shader::Arguments &arguments, uint32_t offset, unsigned words) {
     nir_def *tiles = loadRecord(b, stage, arguments.drawOffset() + offsetof(shader::PassArguments, tiles), 2);
@@ -11,7 +17,6 @@ static nir_def *loadTiles(nir_builder *b, shader::Stage stage, const shader::Arg
 }
 
 nir_def *Translator::tileWords(uint32_t offset, unsigned words) {
-    if (key.takesCommands) throw Refusal("Imageblocks and the threadgroup memory of a render pass are not supported with indirect command buffers");
     stage.arguments.readsTiles = 1;
     return loadTiles(&b, entry.stage, stage.arguments, offset, words);
 }
@@ -24,12 +29,22 @@ nir_def *Translator::tile() {
 }
 
 nir_def *Translator::tileMemory(nir_def *offset) {
-    nir_def *at = tile(), *row = nir_imul(&b, nir_channel(&b, at, 1), tileWords(offsetof(shader::Tiles, count), 1));
-    nir_def *place = nir_iadd(&b, nir_imul(&b, nir_iadd(&b, row, nir_channel(&b, at, 0)), tileWords(offsetof(shader::Tiles, tileBytes), 1)), offset);
+    nir_def *at = tile(), *count = tileWords(offsetof(shader::Tiles, count), 2);
+    nir_def *row = nir_iadd(&b, nir_imul(&b, nir_load_layer_id(&b), nir_channel(&b, count, 1)), nir_channel(&b, at, 1));
+    nir_def *number = nir_iadd(&b, nir_imul(&b, row, nir_channel(&b, count, 0)), nir_channel(&b, at, 0));
+    nir_def *place = nir_iadd(&b, nir_imul(&b, number, tileWords(offsetof(shader::Tiles, tileBytes), 1)), offset);
     return nir_iadd(&b, nir_pack_64_2x32(&b, tileWords(offsetof(shader::Tiles, threadgroupMemory), 2)), nir_u2u64(&b, place));
 }
 
-// What Turnip cannot know of a tile function's grid, which is the pass. The hardware numbers the tiles that it renders at a time from zero.
+nir_def *Translator::ofPixel(uint32_t array, nir_def *at, nir_def *bytes) {
+    nir_def *all = nir_imul(&b, tileWords(offsetof(shader::Tiles, size), 2), tileWords(offsetof(shader::Tiles, count), 2));
+    nir_def *row = nir_iadd(&b, nir_imul(&b, nir_load_layer_id(&b), nir_channel(&b, all, 1)), nir_channel(&b, at, 1));
+    nir_def *number = nir_iadd(&b, nir_imul(&b, row, nir_channel(&b, all, 0)), nir_channel(&b, at, 0));
+    return nir_iadd(&b, nir_pack_64_2x32(&b, tileWords(array, 2)), nir_umul_2x32_64(&b, number, bytes));
+}
+
+// What Turnip cannot know of a tile function's grid, which is the pass. The hardware numbers the tiles that it renders at a time from zero, and
+// the layers of the pass lie behind each other.
 static bool readTiles(nir_builder *b, nir_intrinsic_instr *i, void *data) {
     auto &arguments = *static_cast<const shader::Arguments *>(data);
     b->cursor = nir_after_instr(&i->instr);
@@ -42,7 +57,10 @@ static bool readTiles(nir_builder *b, nir_intrinsic_instr *i, void *data) {
         nir_def_replace(&i->def, nir_u2uN(b, deep(loadTiles(b, shader::Stage::Compute, arguments, offsetof(shader::Tiles, count), 2), 1), i->def.bit_size));
         return true;
     case nir_intrinsic_load_workgroup_id:
-        nir_def_rewrite_uses_after(&i->def, nir_iadd(b, &i->def, deep(loadTiles(b, shader::Stage::Compute, arguments, offsetof(shader::Tiles, first), 2), 0)));
+        nir_def_rewrite_uses_after(&i->def, deep(nir_iadd(b, nir_trim_vector(b, &i->def, 2), loadTiles(b, shader::Stage::Compute, arguments, offsetof(shader::Tiles, first), 2)), 0));
+        return true;
+    case nir_intrinsic_load_layer_id:
+        nir_def_replace(&i->def, nir_channel(b, nir_load_workgroup_id(b), 2));
         return true;
     default: return false;
     }
@@ -71,52 +89,159 @@ void Translator::placeTiles() {
 
 // ---- implicit layouts: the attachments themselves
 
+// All of them have to be known for the place of the first, as the colours of a sample lie side by side.
+void Translator::findDrawn() {
+    for (auto &function : module) {
+        if (!function.getName().starts_with("air.store.implicit_imageblock")) continue;
+        for (auto *user : function.users()) {
+            auto *store = dyn_cast<llvm::CallInst>(user);
+            const auto attachment = store ? constantOf(store->getArgOperand(1)) : std::nullopt;
+            if (attachment && *attachment < 8 && key.drawnFormats[*attachment]) stage.drawsAttachments |= 1u << *attachment;
+        }
+    }
+    stage.colorBytes = key.samples * wordsBefore(8) * 4;
+}
+
+pipe_format Translator::drawnFormat(unsigned attachment) const { return vk_format_to_pipe_format(key.drawnFormats[attachment]); }
+
+// A texel of each takes whole words.
+unsigned Translator::wordsBefore(unsigned attachment) const {
+    unsigned words = 0;
+    for (unsigned i = 0; i < attachment; ++i)
+        if (stage.drawsAttachments >> i & 1) words += DIV_ROUND_UP(util_format_get_blocksize(drawnFormat(i)), 4);
+    return words;
+}
+
 namespace {
+
+nir_def *toBits(nir_builder *b, nir_def *x, nir_alu_type number, unsigned bits) {
+    return number == nir_type_float ? nir_f2fN(b, x, bits) : number == nir_type_int ? nir_i2iN(b, x, bits) : nir_u2uN(b, x, bits);
+}
+
+// What the pass keeps of a pixel until it is drawn, see shader::Tiles: its texels, for a function to read what the attachment will hold.
+class DrawnPixel {
+public:
+    DrawnPixel(Translator &t, nir_def *at)
+        : t(t), b(&t.b), written(t.ofPixel(offsetof(shader::Tiles, colorsWritten), at, nir_imm_int(b, shader::colorsWrittenBytes(t.key.samples)))),
+          colors(t.ofPixel(offsetof(shader::Tiles, colors), at, nir_imm_int(b, t.stage.colorBytes))) {}
+
+    nir_def *attachments(nir_def *sample) const {      // that have a colour
+        return nir_iand_imm(b, nir_ushr(b, nir_load_global(b, 1, 32, word(sample), .access = ACCESS_COHERENT), shift(sample)), 0xff);
+    }
+    void forget(nir_def *sample) const {
+        nir_global_atomic(b, 32, word(sample), nir_inot(b, nir_ishl(b, nir_imm_int(b, 0xff), shift(sample))), .atomic_op = nir_atomic_op_iand);
+    }
+    nir_def *load(unsigned attachment, nir_def *sample) const {
+        const unsigned words = t.wordsBefore(attachment + 1) - t.wordsBefore(attachment);
+        return nir_format_unpack_rgba(b, nir_load_global(b, words, 32, place(attachment, sample), .access = ACCESS_COHERENT), t.drawnFormat(attachment));
+    }
+    void store(unsigned attachment, nir_def *samples, nir_def *color) const {
+        nir_def *texel = nir_format_pack_rgba(b, t.drawnFormat(attachment), nir_pad_vec4(b, color));
+        for (unsigned first = 0; first < t.key.samples; first += 4) {
+            nir_def *marks = nir_imm_int(b, 0);
+            for (unsigned n = first; n < std::min<unsigned>(first + 4, t.key.samples); ++n) {
+                t.when(nir_test_mask(b, samples, 1u << n), [&] { nir_store_global(b, texel, place(attachment, nir_imm_int(b, n)), .access = ACCESS_COHERENT); });
+                marks = nir_ior(b, marks, nir_ishl_imm(b, nir_ubitfield_extract_imm(b, samples, n, 1), 8 * (n - first) + attachment));
+            }
+            nir_global_atomic(b, 32, word(nir_imm_int(b, first)), marks, .atomic_op = nir_atomic_op_ior);
+        }
+    }
+
+private:
+    nir_def *word(nir_def *sample) const { return nir_iadd(b, written, nir_u2u64(b, nir_iand_imm(b, sample, ~3u))); }
+    nir_def *shift(nir_def *sample) const { return nir_ishl_imm(b, nir_iand_imm(b, sample, 3), 3); }
+    nir_def *place(unsigned attachment, nir_def *sample) const {
+        nir_def *word = nir_iadd_imm(b, nir_imul_imm(b, sample, t.wordsBefore(8)), t.wordsBefore(attachment));
+        return nir_iadd(b, colors, nir_u2u64(b, nir_imul_imm(b, word, 4)));
+    }
+
+    Translator &t;
+    nir_builder *b;
+    nir_def *written, *colors;
+};
 
 struct Texel {
     unsigned attachment;
     nir_def *at;                                       // in the pass
+    nir_def *inImage(nir_builder *b) const { return nir_vec4(b, nir_channel(b, at, 0), nir_channel(b, at, 1), nir_load_layer_id(b), nir_imm_int(b, 0)); }
 };
 Texel texelOf(const Call &c, unsigned first) {         // the operands from there: the attachment, the coordinate in the tile
     if (!c.t.isTile()) c.refuse("is only there in a tile function of a render pass");
-    if (c.t.key.samples > 1)
-        c.refuse("is not supported in a pass with " + std::to_string(c.t.key.samples) + " samples a pixel, of which the GPU's compute functions cannot write one");
     const unsigned attachment = c.immediate(first);
     if (attachment > 7) c.refuse("names colour attachment " + std::to_string(attachment) + ", above Metal's limit");
     auto *b = c.b();
     nir_def *corner = nir_imul(b, c.t.tile(), c.t.tileWords(offsetof(shader::Tiles, size), 2));
-    return {attachment, nir_pad_vec4(b, nir_iadd(b, corner, nir_u2u32(b, c.def(first + 1))))};
+    return {attachment, nir_iadd(b, corner, nir_u2u32(b, c.def(first + 1)))};
 }
 
 }  // namespace
 
-// (attachment, coordinate, sample or colour, which of them)
+// (attachment, coordinate, sample or colour, which of them). Each sample has a colour of its own here.
 Value loadImageblock(const Call &c) {
     auto *b = c.b();
     auto *t = c.call.getType();
     const Texel texel = texelOf(c, 0);
     c.t.stage.readsAttachments |= 1u << texel.attachment;
-    nir_def *zero = nir_imm_int(b, 0);
-    nir_def *color = nir_image_load(b, 4, 32, nir_imm_int(b, texel.attachment), texel.at, zero, zero, .image_dim = GLSL_SAMPLER_DIM_2D,
-                                    .dest_type = nir_alu_type(c.t.numberOf(texel.attachment, t) | 32));
+    const auto number = c.t.numberOf(texel.attachment, t);
+    nir_def *zero = nir_imm_int(b, 0), *sample = c.t.key.samples > 1 ? nir_u2u32(b, c.def(3)) : zero;
+    nir_def *color = nir_image_load(b, 4, 32, nir_imm_int(b, texel.attachment), texel.inImage(b), sample, zero,
+                                    .image_dim = c.t.key.samples > 1 ? GLSL_SAMPLER_DIM_MS : GLSL_SAMPLER_DIM_2D, .image_array = true,
+                                    .access = c.t.key.drawnFormats[texel.attachment] ? ACCESS_NON_WRITEABLE : gl_access_qualifier(0), .dest_type = nir_alu_type(number | 32));
+    if (c.t.stage.drawsAttachments >> texel.attachment & 1) {
+        const DrawnPixel pixel(c.t, texel.at);
+        color = c.t.choose(nir_test_mask(b, pixel.attachments(sample), 1u << texel.attachment), [&] { return pixel.load(texel.attachment, sample); }, color);
+    }
     return {c.t.fit(c.t.decoded(texel.attachment, color), t)};
 }
 
-// (value, attachment, coordinate, sample or colour, which of them), or the last a mask of samples
+// (value, attachment, coordinate, sample or colour, which of them), or in place of the last two a mask of samples
 Value storeImageblock(const Call &c) {
     auto *b = c.b();
     const Texel texel = texelOf(c, 1);
     const auto number = c.t.numberOf(texel.attachment, c.operand(0)->getType());
     c.t.stage.writesAttachments |= 1u << texel.attachment;
+    nir_def *one = nir_imm_int(b, 1), *samples = c.name.contains(".mask.") ? nir_u2u32(b, c.def(3)) : c.t.key.samples > 1 ? nir_ishl(b, one, nir_u2u32(b, c.def(4))) : one;
     nir_def *zero = nir_imm_int(b, 0), *color = c.t.encoded(texel.attachment, c.def(0));
-    if (color->bit_size < 16) color = number == nir_type_int ? nir_i2i32(b, color) : nir_u2u32(b, color);
-    auto store = [&] {
-        nir_image_store(b, nir_imm_int(b, texel.attachment), texel.at, zero, nir_pad_vec4(b, color), zero, .image_dim = GLSL_SAMPLER_DIM_2D,
+    const bool isDrawn = c.t.key.drawnFormats[texel.attachment];
+    if (isDrawn || color->bit_size < 16) color = toBits(b, color, number, 32);
+    if (isDrawn) {
+        DrawnPixel(c.t, texel.at).store(texel.attachment, samples, color);
+        return {};
+    }
+    c.t.when(nir_test_mask(b, samples, 1), [&] {
+        nir_image_store(b, nir_imm_int(b, texel.attachment), texel.inImage(b), zero, nir_pad_vec4(b, color), zero, .image_dim = GLSL_SAMPLER_DIM_2D, .image_array = true,
                         .access = ACCESS_NON_READABLE, .src_type = nir_alu_type(number | color->bit_size));
-    };
-    if (c.name.contains(".mask.")) c.t.when(nir_test_mask(b, c.def(3), 1), store);
-    else store();
+    });
     return {};
+}
+
+// Of a triangle over every layer of the pass. It has the argument record of the tile function, which it follows.
+std::vector<nir_shader *> Translator::drawing(const nir_shader_compiler_options *options) {
+    begin(MESA_SHADER_VERTEX, options);
+    nir_def *corner = nir_load_vertex_id(&b);
+    auto side = [&](unsigned far) { return nir_bcsel(&b, nir_ieq_imm(&b, corner, far), nir_imm_float(&b, 3), nir_imm_float(&b, -1)); };
+    outputVariable(VARYING_SLOT_POS, GLSL_TYPE_FLOAT, nir_vec4(&b, side(1), side(2), nir_imm_float(&b, 0), nir_imm_float(&b, 1)));
+    outputVariable(VARYING_SLOT_LAYER, GLSL_TYPE_INT, nir_load_instance_id(&b));
+    std::vector<nir_shader *> stages = {end()};
+
+    begin(MESA_SHADER_FRAGMENT, options);
+    shader->info.fs.origin_upper_left = true;
+    nir_def *sample = key.samples > 1 ? nir_load_sample_id(&b) : nir_imm_int(&b, 0);
+    const DrawnPixel own(*this, pixel());
+    nir_def *written = own.attachments(sample);
+    nir_terminate_if(&b, nir_ieq_imm(&b, written, 0));
+    own.forget(sample);
+    for (unsigned i = 0; i < 8; ++i) {
+        if (!(stage.drawsAttachments >> i & 1)) continue;
+        const pipe_format format = drawnFormat(i);
+        const auto number = util_format_is_pure_sint(format) ? nir_type_int : util_format_is_pure_uint(format) ? nir_type_uint : nir_type_float;
+        nir_def *color = own.load(i, sample);
+        if (key.colorCode(i) == shader::ColorCode::Srgb) color = decoded(i, color);     // the hardware goes through the curve again
+        if (stage.drawsAttachments != 1u << i) color = nir_bcsel(&b, nir_test_mask(&b, written, 1u << i), color, ownTexel(i, number));
+        outputVariable(FRAG_RESULT_DATA0 + i, nir_get_glsl_base_type_for_nir_type(nir_alu_type(number | 32)), color);
+    }
+    stages.push_back(end());
+    return stages;
 }
 
 // ---- explicit layouts: memory for all pixels of a render pass, see shader::Tiles, or else threadgroup memory
@@ -124,14 +249,12 @@ Value storeImageblock(const Call &c) {
 PixelBlock::PixelBlock(Translator &t) : mode(t.inPass() ? nir_var_mem_global : nir_var_mem_shared) {
     auto *b = &t.b;
     if (t.inPass()) {
-        nir_def *side = t.tileWords(offsetof(shader::Tiles, size), 2), *across = t.tileWords(offsetof(shader::Tiles, count), 1);
+        nir_def *side = t.tileWords(offsetof(shader::Tiles, size), 2);
         for (unsigned i = 0; i < 2; ++i) size[i] = nir_channel(b, side, i);
         pixelBytes = t.tileWords(offsetof(shader::Tiles, pixelBytes), 1);
-        rowBytes = nir_imul(b, nir_imul(b, across, size[0]), pixelBytes);
-        start = nir_pack_64_2x32(b, t.tileWords(offsetof(shader::Tiles, imageblocks), 2));
-        if (!t.isTile()) return;
-        nir_def *corner = nir_imul(b, t.tile(), side);
-        start = at(b, nir_channel(b, corner, 0), nir_channel(b, corner, 1));
+        sampleBytes = nir_ushr_imm(b, pixelBytes, util_logbase2(t.key.samples));
+        rowBytes = nir_imul(b, nir_imul(b, size[0], t.tileWords(offsetof(shader::Tiles, count), 1)), pixelBytes);
+        start = t.ofPixel(offsetof(shader::Tiles, imageblocks), t.isTile() ? nir_imul(b, t.tile(), side) : nir_imm_ivec2(b, 0, 0), pixelBytes);
         return;
     }
     const shader::Arguments &arguments = t.stage.arguments;
@@ -139,19 +262,19 @@ PixelBlock::PixelBlock(Translator &t) : mode(t.inPass() ? nir_var_mem_global : n
     nir_def *word = t.recordWords(arguments.threadgroupOffset(shader::imageblockMemory), 1);
     start = nir_ishl_imm(b, nir_iand_imm(b, word, 0x7ff), 4);
     for (unsigned i = 0; i < 2; ++i) size[i] = nir_iadd_imm(b, nir_ubitfield_extract_imm(b, word, 11 + 10 * i, 10), 1);
-    pixelBytes = nir_imm_int(b, t.stage.imageblockBytes);
+    pixelBytes = sampleBytes = nir_imm_int(b, t.stage.imageblockBytes);
     rowBytes = nir_imul(b, size[0], pixelBytes);
 }
 
-nir_def *PixelBlock::at(nir_builder *b, nir_def *x, nir_def *y) const {
-    return nir_iadd(b, start, nir_u2uN(b, nir_iadd(b, nir_imul(b, y, rowBytes), nir_imul(b, x, pixelBytes)), start->bit_size));
+nir_def *PixelBlock::at(nir_builder *b, nir_def *place, nir_def *sample) const {
+    nir_def *row = nir_imul(b, nir_channel(b, place, 1), rowBytes), *pixel = nir_imul(b, nir_channel(b, place, 0), pixelBytes);
+    return nir_iadd(b, start, nir_u2uN(b, nir_iadd(b, nir_iadd(b, row, pixel), nir_imul(b, sample, sampleBytes)), start->bit_size));
 }
 
-// (coordinate, sample or colour, which of them): the address of the pixel
+// (coordinate, sample or colour, which of them): the address of that sample of the pixel
 Value imageblockData(const Call &c) {
     auto *b = c.b();
-    nir_def *place = nir_u2u32(b, c.def(0));
-    return {PixelBlock(c.t).at(b, nir_channel(b, place, 0), nir_channel(b, place, 1))};
+    return {PixelBlock(c.t).at(b, nir_u2u32(b, c.def(0)), nir_u2u32(b, c.def(2)))};
 }
 
 Value imageblockSize(const Call &c) {
@@ -162,14 +285,13 @@ Value imageblockSize(const Call &c) {
 
 // What a fragment function takes of its pixel or leaves there. That may be a part of the layout, whose members have the same names.
 void Translator::eachOfPixel(const Item &item, llvm::Type *t, llvm::function_ref<void(unsigned, llvm::Type *, nir_deref_instr *)> visit) {
-    if (key.samples > 1) throw Refusal("The imageblock " + item.name() + " is not supported in a pass with " + std::to_string(key.samples) + " samples a pixel");
     auto *structure = dyn_cast<llvm::StructType>(t);
     if (!structure) throw Refusal("The imageblock " + item.name() + " has a form that is not supported");
     const auto here = item.members("struct_type_info"), all = item.members(item.has("imageblock_master") ? "imageblock_master" : "struct_type_info");
     const uint32_t align = item.value("arg_type_align_size").value_or(4);
     for (auto &member : all) stage.imageblockBytes = std::max<uint32_t>(stage.imageblockBytes, llvm::alignTo(member.offset + member.bytes, align));
     stage.ordered = true;
-    nir_def *at = pixel(), *place = PixelBlock(*this).at(&b, nir_channel(&b, at, 0), nir_channel(&b, at, 1));
+    nir_def *place = PixelBlock(*this).at(&b, pixel(), key.samples > 1 ? nir_load_sample_id(&b) : nir_imm_int(&b, 0));
     for (auto &member : here) {
         auto found = llvm::find_if(all, [&](auto &one) { return one.name == member.name; });
         if (found == all.end()) throw Refusal("The imageblock " + item.name() + " has no member " + member.name.str());

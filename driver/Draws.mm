@@ -409,12 +409,9 @@ void Draws::drawPatchesIndirect(const adreno::Memory &indices, uint64_t argument
 // ---- tiles
 
 uint64_t Draws::tiles() {
-    if (_pass.layers() > 1) {
-        _recording.fail(@"functions that reach into the tiles of a pass of several layers");
-        return 0;
-    }
     if (!_part.tiles.address) _part.tiles = upkeep.allocate(sizeof(shader::Tiles));
-    _part.pixelBytes = std::max(_part.pixelBytes, _pipeline->_imageblockBytes);
+    _part.sampleBytes = std::max(_part.sampleBytes, _pipeline->_imageblockBytes);
+    _part.colorBytes = std::max(_part.colorBytes, _pipeline->_colorBytes);
     return _part.tiles.address;
 }
 
@@ -439,6 +436,10 @@ void Draws::dispatchThreadsPerTile(MTLSize threads) {
     vkCmdPushConstants(_commands, _recording.device->_gpu->layout, VK_SHADER_STAGE_ALL, shader::recordAddressOffset(shader::Stage::Compute),
                        sizeof run.record, &run.record);
     adreno::dispatchTiles(_commands, arguments.tiles, arguments.threads, run.dispatch.threadgroupBytes);
+    if (_pipeline->_drawing) {
+        adreno::drawBehindTiles(_commands, _pipeline->_drawing, {_pass.width(), _pass.height(), _pass.layers()});
+        _bound = VK_NULL_HANDLE;
+    }
     _vertex.rewrite();                                 // whose record had its address there
     _part.usedColors |= _pipeline->_usedColors;
     _part.drawn = {{0, 0}, {_pass.width(), _pass.height()}};

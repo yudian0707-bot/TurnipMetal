@@ -51,7 +51,7 @@ All Snapdragon 8 Elite devices have the same GPU and share one driver bundle. Th
 | Rendering | ✅ | Tessellation, multisampling with up to eight samples and custom positions, programmable blending, raster order groups, barycentric coordinates, rasterization rate maps, vertex amplification |
 | Mesh shaders | ✅ | Object and mesh functions, also with counts that the GPU writes |
 | Ray tracing | ✅ | On the GPU's ray tracing unit: intersectors, ray queries, intersection functions, nested instances, refitting and compaction |
-| Tile shaders and imageblocks | 🟡 | Implicit and explicit layouts, threadgroup memory of a pass; one sample a pixel |
+| Tile shaders and imageblocks | 🟡 | Implicit and explicit layouts, also with several samples and layers, and threadgroup memory of a pass; no explicit layout that shares the attachments' memory or is returned together with depth or stencil |
 | GPU-driven rendering | ✅ | Indirect command buffers whose draws and dispatches the GPU can write |
 | Compute | ✅ | SIMD-group matrices, 64-bit atomics, function pointers and tables, dynamic libraries |
 | Resources | ✅ | Sparse buffers and textures, argument buffers, heaps, events and surfaces shared between processes |

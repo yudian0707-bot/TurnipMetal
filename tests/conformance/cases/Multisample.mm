@@ -210,6 +210,42 @@ fragment Out f(float4 position [[position]]) { return {float4(1), uint(position.
     }
 }
 
+CASE("msaa.coverage-behind-the-tests") {
+    // A sheet lies behind a triangle. Its fragments are told the samples that the triangle leaves to them.
+    for (NSUInteger samples : sampleCounts()) {
+        void (^deep)(MTLRenderPipelineDescriptor *) = ^(MTLRenderPipelineDescriptor *descriptor) {
+            descriptor.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+        };
+        id<MTLRenderPipelineState> front = sampling(@R"metal(
+vertex float4 v(uint id [[vertex_id]], constant float2 *points [[buffer(0)]]) { return place(points[id], 32, 0.25); }
+fragment float4 f() { return 1; }
+)metal", samples, deep);
+        id<MTLRenderPipelineState> sheet = sampling(@R"metal(
+vertex float4 v(uint id [[vertex_id]]) { return cover(id, 0.5); }
+[[early_fragment_tests]] fragment void f(float4 position [[position]], uint mask [[sample_mask, post_depth_coverage]], device uint *masks [[buffer(0)]]) {
+    masks[uint(position.y) * 32 + uint(position.x)] = mask;
+}
+)metal", samples, deep);
+        id<MTLTexture> image = multisampled(32, 32, samples);
+        id<MTLBuffer> masks = buffer(32 * 32 * 4);
+        render(withDepth(passTo(image), multisampled(32, 32, samples, MTLPixelFormatDepth32Float), 1), ^(id<MTLRenderCommandEncoder> encoder) {
+            [encoder setDepthStencilState:depthTest(MTLCompareFunctionLess, true)];
+            drawTriangle(encoder, front);
+            [encoder setRenderPipelineState:sheet];
+            [encoder setFragmentBuffer:masks offset:0 atIndex:0];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        });
+        const std::vector<Color> stored = samplesOf(image);
+        for (size_t pixel = 0; pixel < 32 * 32; pixel++) {
+            uint32_t left = 0;
+            for (size_t sample = 0; sample < samples; sample++) left |= uint32_t(stored[pixel * samples + sample][0] == 0) << sample;
+            if (contents<uint32_t>(masks)[pixel] == left) continue;
+            mismatch(@"%lux at (%zu, %zu): the mask is %#x, not %#x", samples, pixel % 32, pixel / 32, contents<uint32_t>(masks)[pixel], left);
+            break;
+        }
+    }
+}
+
 CASE("msaa.alpha-to-coverage-and-one") {
     id<MTLRenderPipelineState> state = sampling(@R"metal(
 vertex float4 v(uint id [[vertex_id]]) { return cover(id); }

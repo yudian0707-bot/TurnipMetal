@@ -43,6 +43,8 @@ struct KernelFunction {
     KernelFunction _object, _mesh;                     // instead of a vertex function
     KernelFunction _tile;                              // instead of all the others, and of _descriptor
     MTLTileRenderPipelineDescriptor *_Nullable _tileDescriptor;
+    VkPipeline _drawing;                               // of what a tile function cannot write itself, if anything, see shader::Tiles
+    uint32_t _colorBytes;                              // that this takes of a pixel
     uint32_t _corners;                                 // of the mesh's primitives
     bool _sharesVertices;                              // they do
     uint32_t _payloadBytes;                            // of an object threadgroup
@@ -53,7 +55,7 @@ struct KernelFunction {
     bool _scalesFactors;
     float _mostFactor;
     uint8_t _usedColors;                               // the colour attachments its fragments or tiles read or may write
-    uint32_t _imageblockBytes;                         // of a pixel, for an imageblock whose layout its functions give
+    uint32_t _imageblockBytes;                         // of a sample, for an imageblock whose layout its functions give
     bool _takesCommands;                               // from indirect command buffers
     bool _amplifies;                                   // its vertices may be of two views, see shader::viewPlace
     bool _mapsColors;                                  // to attachments by the encoder's map

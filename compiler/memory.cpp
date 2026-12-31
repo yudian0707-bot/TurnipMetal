@@ -149,6 +149,8 @@ nir_deref_instr *Translator::deref(const llvm::Value *p, llvm::Type *pointee, un
 nir_def *Translator::bytes(const llvm::Value *index, uint64_t stride) {
     auto *extended = dyn_cast<llvm::SExtInst>(index);
     nir_def *i = def(extended ? extended->getOperand(0) : index);
+    // Narrower integers have zeros above the sign bit, and IR3 rejects 1-bit booleans in nir_i2i32.
+    if (extended && (i->bit_size == 1 || !extended->getSrcTy()->isIntegerTy(i->bit_size))) i = def(index);
     if (i->bit_size == 64) return nir_imul_imm(&b, i, stride);
     i = nir_i2i32(&b, i);
     if (util_is_power_of_two_nonzero64(stride) && stride < 1ull << 31) {

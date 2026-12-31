@@ -20,6 +20,7 @@ Factors readFactors(nir_builder *b, const shader::Tessellation &t, nir_def *addr
     if (t.partition == FractionalOdd) most = nir_fadd_imm(b, most, -1);
     Factors f{{}, nir_imm_true(b)};
     b->fp_math_ctrl = nir_fp_exact;
+    scale = nir_f2f32(b, nir_f2f16_rtne(b, scale));
     for (unsigned i = 0; i < count; ++i) {
         nir_def *half = nir_load_global(b, 1, 16, nir_iadd_imm(b, address, 2 * i), .access = gl_access_qualifier(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER), .align_mul = 2);
         constexpr unsigned infinity = 0x7c00;

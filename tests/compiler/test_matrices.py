@@ -110,15 +110,19 @@ declare void @air.wait_simdgroup_events(i32, ptr)
 
 
 class Matrices(unittest.TestCase):
-    def execute(self, body, buffers, declarations):
-        """body over (type, values), in one simdgroup. Returns what the buffers hold then."""
+    def compile(self, body, buffers, declarations):
         types = [t for t, _ in buffers]
         lanes = [{'bfloat': 'i16'}.get(t, t) for t in types]
         text = air.kernel(body, lanes, [], declarations, extra=[('i32 %lane', '!"air.thread_index_in_simdgroup"')])
         nir, header = lab.compile(air.assemble(text), lab.COMPUTE)
         self.assertEqual(32, header.threadExecutionWidth)
+        return types, nir, header
+
+    def execute(self, body, buffers, declarations, threads=32):
+        """body over (type, values), in one threadgroup. Returns what the buffers hold then."""
+        types, nir, header = self.compile(body, buffers, declarations)
         memory = [lab.Buffer(pack(t, values)) for t, values in buffers]
-        lab.dispatch(nir, header, lab.record(header, lab.Heap(), {n: m.address for n, m in enumerate(memory)}), (1, 1, 1), (32, 1, 1), simdgroup=32)
+        lab.dispatch(nir, header, lab.record(header, lab.Heap(), {n: m.address for n, m in enumerate(memory)}), (1, 1, 1), (threads, 1, 1), simdgroup=32)
         return [unpack(t, m.bytes()) for t, m in zip(types, memory)]
 
     def test_load_and_store(self):
@@ -180,6 +184,76 @@ call void {store("float")}(<64 x float> %m, ptr addrspace(1) %b1, {SMALL})''', [
                          f'call void {store(types[0])}(<64 x {types[0]}> %m, ptr addrspace(1) %b3, {SMALL})')
                 *_, got = self.execute(body, [*zip(types[1:], (a, b, c)), (types[0], [0.0] * 64)], declare(*set(types)) + declare_product(*types))
                 self.assertEqual(sums(a, b, c), got)
+
+    @staticmethod
+    def widened(t, n, name):
+        """Matrix %NAME in single precision of buffer N's elements of type T, which the thread reads and widens by itself, as MLX's kernels do."""
+        return f'''%at{n} = getelementptr {t}, ptr addrspace(1) %b{n}, i32 %own
+%v{n} = load <2 x {t}>, ptr addrspace(1) %at{n}, align 2
+%f{n} = {f'fpext <2 x {t}> %v{n} to <2 x float>' if t != 'float' else f'fadd <2 x float> %v{n}, zeroinitializer'}
+%{name} = shufflevector <2 x float> %f{n}, <2 x float> poison, <64 x i32> <i32 0, i32 1{", i32 poison" * 62}>
+'''
+    OWN = PLACE + '''%eight = shl i32 %row, 3
+%own = add i32 %eight, %column
+'''
+
+    def test_factors_that_the_function_widened(self):
+        a, b, c = whole(1), whole(2), whole(3)
+        a[5], b[7], b[40] = -0.0, 2.0 ** -14, 1.5                          # below, the last bits of each type have to come through
+        for left, right in (('half', 'half'), ('bfloat', 'bfloat'), ('half', 'float'), ('float', 'bfloat')):
+            with self.subTest(left=left, right=right):
+                body = self.OWN + self.widened(left, 0, 'm0') + self.widened(right, 1, 'm1') + f'''%m2 = call <64 x float> {load('float')}(ptr addrspace(1) %b2, {SMALL})
+%m = call fast <64 x float> {product(*['float'] * 4)}(<64 x float> %m0, <64 x float> %m1, <64 x float> %m2)
+call void {store('float')}(<64 x float> %m, ptr addrspace(1) %b3, {SMALL})'''
+                *_, got = self.execute(body, [(left, a), (right, b), ('float', c), ('float', [0.0] * 64)], declare('float') + declare_product(*['float'] * 4))
+                self.assertEqual(sums(a, b, c), got)
+
+    def test_words_between_quads(self):
+        """One product in single precision takes two of the left row and six of the right columns. Of 16 bits two fit into a word, also when the
+        function or the product widens them."""
+        F, H, B = LETTERS
+        a = [0.0] * 64
+        for words, types in ((8, (F, F, F, F)), (4, (H, H, H, H)), (4, (B, B, B, B)), (4, (F, B, H, F)), (7, (F, H, F, F))):
+            body = ''.join(f'%m{n} = call <64 x {t}> {load(t)}(ptr addrspace(1) %b{n}, {SMALL})\n' for n, t in enumerate(types[1:]))
+            body += (f'%m = call fast <64 x {types[0]}> {product(*types)}({", ".join(f"<64 x {t}> %m{n}" for n, t in enumerate(types[1:]))})\n'
+                     f'call void {store(types[0])}(<64 x {types[0]}> %m, ptr addrspace(1) %b3, {SMALL})')
+            with self.subTest(types):
+                _, nir, _ = self.compile(body, [*((t, a) for t in types[1:]), (types[0], a)], declare(*set(types)) + declare_product(*types))
+                self.assertEqual(words, lab.words_between_quads(nir))
+        for t in (H, B):
+            body = self.OWN + self.widened(t, 0, 'm0') + self.widened(t, 1, 'm1') + f'''%m = call fast <64 x float> {product(F, F, F, F)}(<64 x float> %m0, <64 x float> %m1, <64 x float> %m0)
+call void {store(F)}(<64 x float> %m, ptr addrspace(1) %b2, {SMALL})'''
+            with self.subTest(widened=t):
+                _, nir, _ = self.compile(body, [(t, a), (t, a), (F, a)], declare(F) + declare_product(F, F, F, F))
+                self.assertEqual(4, lab.words_between_quads(nir))
+
+    def test_simdgroups_apart(self):
+        """Of 80 threads, the first simdgroup takes another branch than the others, and half of the last is missing: what that one works out is
+        anybody's guess, but it writes only its own elements."""
+        a, b, c = whole(1, 192), whole(2, 192), whole(3, 192)
+        for t in LETTERS:
+            with self.subTest(t):
+                own = SMALL.replace('zeroinitializer', '%from')
+                body = f'''%group = lshr i32 %i, 5
+%down = shl i32 %group, 3
+%start = zext i32 %down to i64
+%from = insertelement <2 x i64> zeroinitializer, i64 %start, i32 1
+{"".join(f"%m{n} = call <64 x {t}> {load(t)}(ptr addrspace(1) %b{n}, {own}){chr(10)}" for n in range(3))}%leads = icmp eq i32 %group, 0
+br i1 %leads, label %one, label %other
+one:
+%ab = call fast <64 x {t}> {product(*[t] * 4)}(<64 x {t}> %m0, <64 x {t}> %m1, <64 x {t}> %m2)
+br label %after
+other:
+%ba = call fast <64 x {t}> {product(*[t] * 4)}(<64 x {t}> %m1, <64 x {t}> %m0, <64 x {t}> %m2)
+br label %after
+after:
+%m = phi <64 x {t}> [ %ab, %one ], [ %ba, %other ]
+call void {store(t)}(<64 x {t}> %m, ptr addrspace(1) %b3, {own})'''
+                *_, got = self.execute(body, [(t, a), (t, b), (t, c), (t, [-99.0] * 256)], declare(t) + declare_product(*[t] * 4), threads=80)
+                self.assertEqual(sums(a[:64], b[:64], c[:64]), got[:64])
+                self.assertEqual(sums(b[64:128], a[64:128], c[64:128]), got[64:128])
+                present = {n for lane in range(16) for n in places(8, lane)}
+                self.assertEqual([-99.0] * 96, [x for n, x in enumerate(got[128:]) if n not in present])
 
     def test_sum_in_a_loop(self):
         """As a kernel multiplies larger matrices: the sum goes around in a phi, and the threads fill the lanes by themselves."""

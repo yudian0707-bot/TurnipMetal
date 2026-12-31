@@ -110,10 +110,11 @@ static void submit_add_entries(struct tu_device *, void *submit, struct tu_cs_en
 
 // Where the job that begins with stream FIRST ends. A job that began within a command buffer would run on the binning processor with nothing
 // set up for it, and the GPU would hang.
-static size_t end_of_job(const Streams &streams, size_t first, size_t room) {
-    if (streams.size() - first <= room)
+static size_t end_of_job(const Streams &streams, size_t first, size_t room, size_t signals) {
+    if (streams.size() - first + signals <= room)
         return streams.size();
-    size_t end = first + room;
+    // If only the signals don't fit, leave the last command buffer for the job that carries them.
+    size_t end = std::min(first + room, streams.size() - 1);
     while (end > first && !(streams[end].flags & GpuIbBegins))
         end--;
     return end;
@@ -177,21 +178,31 @@ static VkResult queue_submit(struct tu_queue *tu, void *submit, struct vk_sync_w
     // for these.
     const bool around = surfaces.size() + waits.size() + signals.size() > jobRoom / 2;
     if (around) {
-        std::vector<GpuSurfaceUse> read(surfaces.begin(), surfaces.end());
-        for (GpuSurfaceUse &use : read)
-            use.access = GpuSurfaceRead;
-        if (VkResult result = submit_names(queue, read, waits, {}))
-            return result;
         surfaces = {};
         waits = signals = {};
     }
 
+    // A refusal lets the caller recycle all the command buffers. Check the splits before submitting anything.
+    const size_t room = jobRoom - surfaces.size();
+    for (size_t first = 0; first < ibs.size();) {
+        const size_t end = end_of_job(streams, first, room - (first ? 0 : waits.size()), signals.size());
+        if (end == first)
+            return vk_errorf(tu->device, VK_ERROR_UNKNOWN, "a command buffer among %zu streams is more than a job holds", ibs.size() - first);
+        first = end;
+    }
+
+    if (around) {
+        std::vector<GpuSurfaceUse> read(queue->surfaces.begin(), queue->surfaces.end());
+        for (GpuSurfaceUse &use : read)
+            use.access = GpuSurfaceRead;
+        if (VkResult result = submit_names(queue, read, queue->waits, {}))
+            return result;
+    }
+
     size_t first = 0;
     do {
-        const size_t end = end_of_job(streams, first, jobRoom - surfaces.size() - waits.size() - signals.size());
+        const size_t end = end_of_job(streams, first, room - waits.size(), signals.size());
         const bool last = end == ibs.size();
-        if (end == first && !last)
-            return vk_errorf(tu->device, VK_ERROR_UNKNOWN, "a command buffer among %zu streams is more than a job holds", ibs.size() - first);
         if (VkResult result = submit_job(queue, ibs.subspan(first, end - first), surfaces, waits, last ? signals : std::span<const GpuPoint>()))
             return result;
         waits = {};

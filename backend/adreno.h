@@ -4,6 +4,7 @@
 #pragma once
 #include <IOKit/IOKitLib.h>
 #include <mach/mach_time.h>
+#include <chrono>
 #include <span>
 #include <vector>
 #include "../shader_abi.h"
@@ -38,14 +39,20 @@ struct Block;                                          // memory that small allo
 
 struct Allocation {
     VkDeviceMemory memory;
-    VkDeviceSize offset, bytes;
+    VkDeviceSize offset, bytes;                        // whole pages, of one with its own memory
     uint64_t address;
     void *contents;                                    // only of Shared, Cached and importPages
     Block *block;                                      // null for an allocation with its own memory
+    uint64_t since;                                    // the newest job when it was made: none up to that one uses it. Zero once
+                                                       // bindPages had it, for an older job may use the sparse addresses
 };
 
 // Zeroed. Small requests share memory; large ones have their own. free may be called while the GPU still uses the memory.
 bool allocate(Device *, VkDeviceSize bytes, VkDeviceSize alignment, Storage, Allocation *);
+// Instead of free, for the next allocate that wants about as much. True if trim has to be called for it. Not for imports nor Memoryless.
+bool keep(Device *, const Allocation &);
+// Frees what has been kept for so long. True if there is more.
+bool trim(Device *, std::chrono::nanoseconds age);
 // KERN_SUCCESS, or why the kernel refused.
 kern_return_t importSurface(Device *, uint32_t surfaceID, Allocation *);
 kern_return_t importPages(Device *, void *pages, VkDeviceSize bytes, Allocation *);
@@ -103,6 +110,8 @@ void dispatch(VkCommandBuffer, const Dispatch &);
 void expectTileFunctions(VkCommandBuffer, std::span<const uint64_t> tiles, VkExtent2D tile);
 // Runs the bound one for every tile, behind the draws before it and in front of those after it. Push constants from 0 on are like dispatch's.
 void dispatchTiles(VkCommandBuffer, uint64_t tiles, const uint32_t (&threadsPerTile)[2], uint32_t threadgroupBytes);
+// A triangle for each layer, which no visibility result counts. All that is set stays, but the bound pipeline does not.
+void drawBehindTiles(VkCommandBuffer, VkPipeline, VkExtent3D pass);
 
 // Commands on memory by its address, for which Vulkan wants a VkBuffer. VK_KHR_device_address_commands has them; Turnip has not got it yet.
 struct Memory { uint64_t address, bytes; };            // at address zero: none
@@ -253,7 +262,7 @@ constexpr uint32_t pageBytes = 4096;
 struct PageBinding { uint32_t page, memory; };         // a page of the addresses, and the one of the memory that it gets
 
 // Submits a job as submit does: it gives those pages of ADDRESSES memory, or takes away what they have when MEMORY is null. No page twice.
-uint64_t bindPages(Device *, Queue *, const Allocation &addresses, const Allocation *memory, std::vector<PageBinding>);
+uint64_t bindPages(Device *, Queue *, const Allocation &addresses, Allocation *memory, std::vector<PageBinding>);
 
 // An image that gets its memory tile by tile is made with VK_IMAGE_CREATE_SPARSE_RESIDENCY_BIT and bound to the start of Sparse addresses.
 // Memory has the same texels in tiles of the same shape, whichever image and level they are of.

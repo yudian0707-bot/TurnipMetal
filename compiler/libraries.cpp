@@ -29,12 +29,6 @@ llvm::StringRef bitcodeOf(llvm::StringRef file) {
     return file.substr(at, bytes);
 }
 
-// Structures of two modules are different types, by whatever name.
-bool sameShape(const llvm::Type *one, const llvm::Type *other) {
-    if (one == other) return true;
-    return one->getTypeID() == other->getTypeID() && one->getNumContainedTypes() && std::ranges::equal(one->subtypes(), other->subtypes(), sameShape);
-}
-
 // Copies out of a library what a module needs of it.
 class Library final : llvm::ValueMaterializer {
 public:
@@ -58,6 +52,7 @@ public:
         auto *value = declared.hasLocalLinkage() ? nullptr : exported(library->getNamedGlobal(declared.getName()));
         if (!value) return false;
         map[value] = &declared;
+        declared.setConstant(value->isConstant());
         declared.setInitializer(mapped(value->getInitializer()));
         initialize();
         return true;
@@ -114,6 +109,18 @@ private:
 
 }  // namespace
 
+// Structures of two modules are different types, by whatever name, and so is what is made of them. Any other type there is once.
+bool sameShape(const llvm::Type *one, const llvm::Type *other) {
+    if (one == other) return true;
+    if (one->getTypeID() != other->getTypeID()) return false;
+    if (one->isArrayTy()) {
+        if (one->getArrayNumElements() != other->getArrayNumElements()) return false;
+    } else if (auto *structure = llvm::dyn_cast<llvm::StructType>(one)) {
+        if (structure->isPacked() != llvm::cast<llvm::StructType>(other)->isPacked()) return false;
+    } else if (!one->isFunctionTy() || one->isFunctionVarArg() != other->isFunctionVarArg()) return false;
+    return std::ranges::equal(one->subtypes(), other->subtypes(), sameShape);
+}
+
 std::unique_ptr<llvm::Module> readModule(std::span<const uint8_t> bitcode, std::span<const uint8_t> libraries, llvm::LLVMContext &context) {
     const auto text = [](std::span<const uint8_t> bytes) { return llvm::StringRef(reinterpret_cast<const char *>(bytes.data()), bytes.size()); };
     auto module = parse(text(bitcode), "function", context);
@@ -124,12 +131,16 @@ std::unique_ptr<llvm::Module> readModule(std::span<const uint8_t> bitcode, std::
         all.emplace_back(parse(bitcodeOf(text(libraries.subspan(sizeof size, size))), "dynamic library", context), *module);
     }
     if (all.empty()) return module;
-    // The first library that has a name wins. What comes along is added at the end of the list, and gets its turn.
+    // The first library that has a name wins. A function that is cloned ahead of a global it uses gets a private copy of it, so whatever the
+    // functions so far have declared is bound before the next one. What comes along is added at the end of the lists, and gets its turn.
     const auto define = [&](auto &declared) {
-        if (declared.isDeclaration()) (void)llvm::any_of(all, [&](Library &library) { return library.define(declared); });
+        return declared.isDeclaration() && llvm::any_of(all, [&](Library &library) { return library.define(declared); });
     };
-    for (auto &function : module->functions()) define(function);
-    for (auto &global : module->globals()) define(global);
+    for (bool progress = true; std::exchange(progress, false);)
+        for (auto &function : module->functions()) {
+            for (auto &global : module->globals()) progress |= define(global);
+            progress |= define(function);
+        }
     for (auto &library : all) library.finish();
     return module;
 }

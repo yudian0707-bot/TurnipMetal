@@ -536,6 +536,69 @@ kernel void cubes(texturecube_array<float> image [[texture(0)]], device float4 *
     expect(near(second, {128 / 255.f, 12 / 255.f, 1 / 255.f, 1}, 1e-6f), @"face +z of the second cube: %@", text(second));
 }
 
+CASE("texture.views-of-other-formats") {
+    // Half of each image is cleared by a pass and half is copied into it: compressed, the two lie differently in memory.
+    constexpr NSUInteger width = 64, height = 64, copied = width * height / 2;
+    struct {
+        MTLPixelFormat format;
+        MTLClearColor clear;
+        std::vector<MTLPixelFormat> views;
+    } const images[] = {
+        {MTLPixelFormatBGRA8Unorm, {0.2, 0.4, 0.6, 1},
+         {MTLPixelFormatR32Uint, MTLPixelFormatRGBA8Uint, MTLPixelFormatBGRA8Unorm_sRGB, MTLPixelFormatRGB9E5Float}},
+        {MTLPixelFormatR32Uint, {0x7c5a3c96, 0, 0, 0}, {MTLPixelFormatRGB9E5Float, MTLPixelFormatRGBA8Unorm}},
+        {MTLPixelFormatBGR10_XR, {0.2, 0.4, 0.6, 1}, {MTLPixelFormatR32Uint}},
+        {MTLPixelFormatA8Unorm, {0, 0, 0, 0.4}, {MTLPixelFormatR8Uint, MTLPixelFormatR8Unorm}},
+        {MTLPixelFormatR8Unorm, {0.4, 0, 0, 1}, {MTLPixelFormatA8Unorm}},
+    };
+    // That there may be views costs an image nothing: it is compressed as one without, which takes more memory than one that is not.
+    MTLTextureDescriptor *plain = textureDescriptor(MTLPixelFormatBGRA8Unorm, 256, 256, anyUse);
+    MTLTextureDescriptor *viewed = textureDescriptor(MTLPixelFormatBGRA8Unorm, 256, 256, anyUse | MTLTextureUsagePixelFormatView);
+    const NSUInteger alone = [device heapTextureSizeAndAlignWithDescriptor:plain].size;
+    const NSUInteger seenOtherwise = [device heapTextureSizeAndAlignWithDescriptor:viewed].size;
+    expect(alone == seenOtherwise, @"an image takes %lu bytes, and %lu when it may be viewed in other formats", alone, seenOtherwise);
+    id<MTLLibrary> readers = library(@R"metal(
+kernel void floats(texture2d<float> image [[texture(0)]], device float4 *seen [[buffer(0)]], uint2 at [[thread_position_in_grid]]) {
+    seen[at.y * 64 + at.x] = image.read(at);
+}
+kernel void integers(texture2d<uint> image [[texture(0)]], device uint4 *seen [[buffer(0)]], uint2 at [[thread_position_in_grid]]) {
+    seen[at.y * 64 + at.x] = image.read(at);
+}
+)metal");
+    std::mt19937 random(11);
+    std::vector<uint32_t> texels(copied);
+    for (uint32_t &texel : texels) texel = uint32_t(random());
+    id<MTLBuffer> source = buffer(texels);
+    for (const auto &one : images) {
+        const NSUInteger bytes = formatOf(one.format).bytes;
+        id<MTLTexture> image = texture(textureDescriptor(one.format, width, height, anyUse | MTLTextureUsagePixelFormatView));
+        render(passTo(image, one.clear), ^(id<MTLRenderCommandEncoder>) {});
+        blit(^(id<MTLBlitCommandEncoder> encoder) {
+            [encoder copyFromBuffer:source sourceOffset:0 sourceBytesPerRow:width * bytes sourceBytesPerImage:0
+                         sourceSize:MTLSizeMake(width, height / 2, 1) toTexture:image destinationSlice:0 destinationLevel:0
+                  destinationOrigin:MTLOriginMake(0, height / 2, 0)];
+        });
+        NSData *bits = bytesOf(image, bytes);
+        for (const MTLPixelFormat format : one.views) {
+            const expect::Format &seenAs = formatOf(format);
+            id<MTLTexture> view = [image newTextureViewWithPixelFormat:format];
+            require(view, @"no view of format %lu of one of format %lu", format, one.format);
+            id<MTLBuffer> seen = buffer(width * height * 16);
+            dispatch(kernel(readers, seenAs.kind == Kind::Uint ? @"integers" : @"floats"), MTLSizeMake(width, height, 1),
+                     ^(id<MTLComputeCommandEncoder> encoder) {
+                [encoder setTexture:view atIndex:0];
+                [encoder setBuffer:seen offset:0 atIndex:0];
+            });
+            int wrong = 0;
+            for (size_t i = 0; i < width * height; i++) {
+                const Texel got = fromWords(seenAs.kind, contents<uint32_t>(seen) + i * 4);
+                wrong += !isTexel(seenAs, got, decode(seenAs, static_cast<const uint8_t *>(bits.bytes) + i * bytes));
+            }
+            expect(!wrong, @"format %lu seen as %s: %d texels are wrong", one.format, seenAs.name, wrong);
+        }
+    }
+}
+
 CASE("texture.view-min-lod") {
     // Every level says its number, and samples take those between two. The least level of detail counts in levels of the viewed texture.
     if (![MTLTextureViewDescriptor instancesRespondToSelector:@selector(setMinLOD:)]) refused(@"this Metal has no minLOD");

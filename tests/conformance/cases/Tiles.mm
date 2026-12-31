@@ -9,10 +9,12 @@ namespace {
 NSString *const everywhere = @"vertex float4 v(uint id [[vertex_id]]) { return cover(id); }\n";
 
 // A tile pipeline for these color attachments.
-id<MTLRenderPipelineState> tilePipeline(id<MTLLibrary> functions, NSString *name, const std::vector<MTLPixelFormat> &formats, bool wholeTile = true) {
+id<MTLRenderPipelineState> tilePipeline(id<MTLLibrary> functions, NSString *name, const std::vector<MTLPixelFormat> &formats, bool wholeTile = true,
+                                        NSUInteger samples = 1) {
     MTLTileRenderPipelineDescriptor *descriptor = [MTLTileRenderPipelineDescriptor new];
     descriptor.tileFunction = function(functions, name);
     descriptor.threadgroupSizeMatchesTileSize = wholeTile;
+    descriptor.rasterSampleCount = samples;
     for (size_t i = 0; i < formats.size(); i++) descriptor.colorAttachments[i].pixelFormat = formats[i];
     NSError *error;
     id<MTLRenderPipelineState> state = [device newRenderPipelineStateWithTileDescriptor:descriptor options:MTLPipelineOptionNone reflection:nil
@@ -22,9 +24,12 @@ id<MTLRenderPipelineState> tilePipeline(id<MTLLibrary> functions, NSString *name
     return state;
 }
 
-id<MTLRenderPipelineState> drawing(id<MTLLibrary> functions, NSString *fragment, const std::vector<MTLPixelFormat> &formats, bool adds = false) {
+id<MTLRenderPipelineState> drawing(id<MTLLibrary> functions, NSString *fragment, const std::vector<MTLPixelFormat> &formats, bool adds = false,
+                                  NSUInteger samples = 1) {
     MTLRenderPipelineDescriptor *descriptor = renderDescriptor(functions);
     descriptor.fragmentFunction = function(functions, fragment);
+    descriptor.rasterSampleCount = samples;
+    descriptor.inputPrimitiveTopology = MTLPrimitiveTopologyClassTriangle;
     for (size_t i = 0; i < formats.size(); i++) descriptor.colorAttachments[i].pixelFormat = formats[i];
     descriptor.colorAttachments[0].blendingEnabled = adds;
     descriptor.colorAttachments[0].destinationRGBBlendFactor = descriptor.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorOne;
@@ -224,6 +229,223 @@ fragment float4 last(Part part [[imageblock_data(Surface)]]) { return float4(0, 
     expectPixels(orders, @"order", ^Color(int x, int y) { return {float(drawn(x, y).order + 1000000), 0, 0, 1}; });
 }
 
+// Every sample of every layer is one of its own. The first function turns their order around in one attachment, the second writes some of
+// another, and the third passes one from the attachments to a layout of its own, whence fragments bring it back.
+void everySample() {
+    id<MTLLibrary> functions = library(@R"metal(
+struct Pixel {
+    half4 color [[color(0)]];
+    uint number [[color(1)]];
+};
+struct Color { half4 value [[color(0)]]; };
+struct Kept {
+    half4 color [[raster_order_group(0)]];
+    uint number [[raster_order_group(0)]];
+};
+struct Place {
+    float4 position [[position]];
+    uint layer [[render_target_array_index]];
+};
+vertex Place v(uint id [[vertex_id]], uint layer [[instance_id]]) { return {cover(id), layer}; }
+fragment Pixel place(Place in [[stage_in]], uint sample [[sample_id]]) {
+    return {half4(floor(in.position.x), floor(in.position.y), sample, in.layer), in.layer * 100 + sample};
+}
+kernel void turn(imageblock<Color, imageblock_layout_implicit> block, ushort2 at [[thread_position_in_threadgroup]]) {
+    const ushort last = block.get_num_samples() - 1;
+    for (ushort i = 0; i < last - i; i++) {
+        const Color one = block.read(at, i, imageblock_data_rate::sample), other = block.read(at, last - i, imageblock_data_rate::sample);
+        block.write(other, at, i, imageblock_data_rate::sample);
+        block.write(one, at, last - i, imageblock_data_rate::sample);
+    }
+}
+kernel void mark(imageblock<Pixel, imageblock_layout_implicit> block, ushort2 at [[thread_position_in_threadgroup]],
+                 uint layer [[render_target_array_index]]) {
+    Pixel pixel = block.read(at, 1, imageblock_data_rate::sample);
+    pixel.number += 1000 * (layer + 1);
+    if (at.x & 1) block.write(pixel, at, ushort(2));
+}
+kernel void keep(imageblock<Pixel, imageblock_layout_implicit> block, imageblock<Kept, imageblock_layout_explicit> kept,
+                 ushort2 at [[thread_position_in_threadgroup]]) {
+    for (ushort i = 0; i < block.get_num_samples(); i++) {
+        const Pixel pixel = block.read(at, i, imageblock_data_rate::sample);
+        threadgroup_imageblock Kept *one = kept.data(at, i, imageblock_data_rate::sample);
+        one->color = pixel.color;
+        one->number = pixel.number + 7;
+    }
+}
+fragment Pixel bring(Kept kept [[imageblock_data]], uint sample [[sample_id]]) { return {half4(0, 0, 0, 16), kept.number + sample * 10000}; }
+kernel void run(texture2d_ms_array<float> colors [[texture(0)]], texture2d_ms_array<uint> numbers [[texture(1)]], device float4 *out [[buffer(0)]],
+                uint3 at [[thread_position_in_grid]]) {
+    const uint samples = colors.get_num_samples(), i = (at.z * colors.get_height() + at.y) * colors.get_width() + at.x;
+    for (uint s = 0; s < samples; s++) {
+        out[2 * (i * samples + s)] = colors.read(at.xy, at.z, s);
+        out[2 * (i * samples + s) + 1] = float4(numbers.read(at.xy, at.z, s));
+    }
+}
+)metal");
+    const std::vector<MTLPixelFormat> formats{MTLPixelFormatRGBA16Float, MTLPixelFormatR32Uint};
+    constexpr NSUInteger across = 300, down = 200, layers = 2;
+    for (NSUInteger samples : {2, 4, 8}) {
+        if (![device supportsTextureSampleCount:samples]) continue;
+        id<MTLRenderPipelineState> places = drawing(functions, @"place", formats, false, samples), brings = drawing(functions, @"bring", formats, true, samples);
+        id<MTLRenderPipelineState> turns = tilePipeline(functions, @"turn", formats, true, samples), marks = tilePipeline(functions, @"mark", formats, true, samples);
+        id<MTLRenderPipelineState> keeps = tilePipeline(functions, @"keep", formats, true, samples);
+        std::vector<id<MTLTexture>> images(2);
+        MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+        pass.renderTargetArrayLength = layers;
+        pass.imageblockSampleLength = keeps.imageblockSampleLength;
+        for (NSUInteger i = 0; i < 2; i++) {
+            MTLTextureDescriptor *descriptor = textureDescriptor(formats[i], across, down);
+            descriptor.textureType = MTLTextureType2DMultisampleArray;
+            descriptor.sampleCount = samples;
+            descriptor.arrayLength = layers;
+            pass.colorAttachments[i].texture = images[i] = texture(descriptor);
+            pass.colorAttachments[i].loadAction = MTLLoadActionClear;
+            pass.colorAttachments[i].storeAction = MTLStoreActionStore;
+        }
+        uint64_t counted[2];
+        for (bool tiles : {false, true}) {
+            id<MTLBuffer> count = pass.visibilityResultBuffer = buffer(sizeof(uint64_t));
+            render(pass, ^(id<MTLRenderCommandEncoder> encoder) {
+                [encoder setVisibilityResultMode:MTLVisibilityResultModeCounting offset:0];
+                [encoder setRenderPipelineState:places];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:layers];
+                if (tiles)
+                    for (id<MTLRenderPipelineState> state in @[turns, marks, keeps]) dispatchTiles(encoder, state);
+                [encoder setRenderPipelineState:brings];
+                [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:layers];
+            });
+            counted[tiles] = contents<uint64_t>(count)[0];
+        }
+        expect(counted[0] && counted[0] == counted[1], @"%llu samples pass, and beside tile functions %llu", counted[0], counted[1]);
+        id<MTLBuffer> out = buffer(across * down * layers * samples * 2 * sizeof(Color));
+        dispatch(kernel(functions, @"run"), MTLSizeMake(across, down, layers), ^(id<MTLComputeCommandEncoder> encoder) {
+            for (NSUInteger i = 0; i < 2; i++) [encoder setTexture:images[i] atIndex:i];
+            [encoder setBuffer:out offset:0 atIndex:0];
+        });
+        std::vector<Color> colors, numbers;
+        for (size_t i = 0; i < across * down * layers * samples; i++) {
+            colors.push_back(contents<Color>(out)[2 * i]);
+            numbers.push_back(contents<Color>(out)[2 * i + 1]);
+        }
+        const int row = int(across * samples), each = int(samples);
+        NSString *what = [NSString stringWithFormat:@"%lu samples", samples];
+        expectPixels(colors, row, [what stringByAppendingString:@", color"], ^Color(int at, int y) {
+            const int sample = at % each, x = at / each;
+            return {float(x), float(y % int(down)), float(each - 1 - sample), float(y / int(down) + 16)};
+        });
+        expectPixels(numbers, row, [what stringByAppendingString:@", number"], ^Color(int at, int y) {
+            const int sample = at % each, layer = y / int(down);
+            const bool marked = at / each & 1 && sample == 1;
+            return {float(layer * 100 + sample + (marked ? 1000 * (layer + 1) : 0) + 7 + sample * 10000), 0, 0, 1};
+        });
+    }
+}
+
+// Formats that hold less than what a function writes, which it reads back and leaves in another attachment: sixteen bits of more than two
+// components and eight of each, in one sample and in several that become one.
+void packed() {
+    id<MTLLibrary> functions = library([everywhere stringByAppendingString:@R"metal(
+struct Pixel {
+    float4 color [[color(0)]];
+    float4 copy [[color(1)]];
+};
+fragment float4 place(float4 position [[position]]) {
+    const uint2 at = uint2(position.xy) % 16;
+    return float4(at.x / 15., at.y / 4 / 3., (at.x ^ at.y) / 15., at.x & 1);
+}
+kernel void turn(imageblock<Pixel, imageblock_layout_implicit> block, ushort2 at [[thread_position_in_threadgroup]]) {
+    if (at.y & 1) return;
+    Pixel pixel = block.read(at);
+    const ushort all = (1 << block.get_num_samples()) - 1;
+    pixel.color = pixel.color.gbra * 2 - 0.25;
+    block.write(pixel, at, all);
+    pixel.copy = block.read(at).color;
+    block.write(pixel, at, all);
+}
+)metal"]);
+    for (MTLPixelFormat format : {MTLPixelFormatB5G6R5Unorm, MTLPixelFormatA1BGR5Unorm, MTLPixelFormatABGR4Unorm, MTLPixelFormatBGR5A1Unorm,
+                                  MTLPixelFormatRGBA8Unorm, MTLPixelFormatBGRA8Unorm_sRGB})
+        for (NSUInteger samples : {1, 4}) {
+            const std::vector<MTLPixelFormat> formats{format, MTLPixelFormatRGBA16Float};
+            id<MTLRenderPipelineState> places = drawing(functions, @"place", formats, false, samples), turns = tilePipeline(functions, @"turn", formats, true, samples);
+            std::vector<id<MTLTexture>> images(2);
+            MTLRenderPassDescriptor *pass = [MTLRenderPassDescriptor renderPassDescriptor];
+            for (NSUInteger i = 0; i < 2; i++) {
+                images[i] = target(300, 200, formats[i]);
+                pass.colorAttachments[i].texture = images[i];
+                pass.colorAttachments[i].loadAction = MTLLoadActionClear;
+                pass.colorAttachments[i].storeAction = MTLStoreActionStore;
+                if (samples == 1) continue;
+                MTLTextureDescriptor *descriptor = textureDescriptor(formats[i], 300, 200);
+                descriptor.textureType = MTLTextureType2DMultisample;
+                descriptor.sampleCount = samples;
+                pass.colorAttachments[i].texture = texture(descriptor);
+                pass.colorAttachments[i].resolveTexture = images[i];
+                pass.colorAttachments[i].storeAction = MTLStoreActionMultisampleResolve;
+            }
+            render(pass, ^(id<MTLRenderCommandEncoder> encoder) {
+                draw(encoder, places);
+                dispatchTiles(encoder, turns);
+            });
+            auto held = [=](const expect::Texel &color) {
+                uint8_t bytes[4];
+                expect::encode(formatOf(format), color, bytes);
+                const expect::Texel texel = expect::decode(formatOf(format), bytes);
+                return Color{float(texel[0]), float(texel[1]), float(texel[2]), float(texel[3])};
+            };
+            auto left = [=](int x, int y) {
+                x %= 16, y %= 16;
+                const Color was = held({x / 15., y / 4 / 3., (x ^ y) / 15., double(x & 1)});
+                return y & 1 ? was : held({was[1] * 2 - 0.25, was[2] * 2 - 0.25, was[0] * 2 - 0.25, was[3] * 2 - 0.25});
+            };
+            NSString *what = [NSString stringWithFormat:@"%s, %lu samples", formatOf(format).name, samples];
+            expectPixels(images[0], what, ^Color(int x, int y) { return left(x, y); }, 1e-3f);
+            expectPixels(images[1], [what stringByAppendingString:@", read back"], ^Color(int x, int y) { return y & 1 ? Color{0, 0, 0, 1} : left(x, y); }, 1e-3f);
+        }
+}
+
+// The draws reach a corner of a pass that takes many parts of the tile memory. The function runs everywhere with what was set for it.
+void corner() {
+    id<MTLLibrary> functions = library(@R"metal(
+struct Pixel { float4 color [[color(0)]]; };
+vertex float4 v(uint id [[vertex_id]], constant float &part [[buffer(0)]]) { return float4((cover(id).xy + 1) * part - 1, 0, 1); }
+fragment float4 more() { return float4(0, 0, 1, 0); }
+kernel void place(imageblock<Pixel, imageblock_layout_implicit> block, constant float2 &scale [[buffer(0)]], device atomic_uint *ran [[buffer(1)]],
+                  ushort2 at [[thread_position_in_threadgroup]], uint2 position [[thread_position_in_grid]]) {
+    Pixel pixel = block.read(at);
+    pixel.color.xy = float2(position) * scale;
+    block.write(pixel, at);
+    if (all(at == 0)) atomic_fetch_add_explicit(ran, 1, memory_order_relaxed);
+}
+)metal");
+    const std::vector<MTLPixelFormat> formats{MTLPixelFormatRGBA32Float};
+    id<MTLRenderPipelineState> adds = drawing(functions, @"more", formats, true), places = tilePipeline(functions, @"place", formats);
+    constexpr int across = 3000, down = 2000;
+    id<MTLTexture> image = target(across, down);
+    id<MTLBuffer> ran = buffer(sizeof(uint32_t));
+    render(passTo(image), ^(id<MTLRenderCommandEncoder> encoder) {
+        const float scale[2] = {2, 3};
+        [encoder setTileBytes:scale length:sizeof scale atIndex:0];
+        [encoder setTileBuffer:ran offset:0 atIndex:1];
+        for (float part : {0.125f, 0.0625f}) {
+            [encoder setVertexBytes:&part length:sizeof part atIndex:0];
+            draw(encoder, adds);
+            if (part == 0.125f) dispatchTiles(encoder, places);
+        }
+    });
+    const uint32_t tiles = (across + 31) / 32 * ((down + 31) / 32);
+    expect(contents<uint32_t>(ran)[0] == tiles, @"%u of %u tiles", contents<uint32_t>(ran)[0], tiles);
+    expectPixels(image, @"placed", ^Color(int x, int y) {
+        const float from = (x + 0.5f) / across + (down - y - 0.5f) / down;       // the corner
+        return {2.f * x, 3.f * y, float((from < 0.25f) + (from < 0.125f)), 0};
+    });
+}
+
+PARTNER(cornerAgain) {
+    corner();
+    channel.send(1);
+}
 PARTNER(tradeAgain) {
     trade();
     channel.send(1);
@@ -233,7 +455,26 @@ PARTNER(deferAgain) {
     channel.send(1);
 }
 
+PARTNER(everySampleAgain) {
+    everySample();
+    channel.send(1);
+}
+PARTNER(packedAgain) {
+    packed();
+    channel.send(1);
+}
+
 }  // namespace
+
+CASE("tile.samples-and-layers", 60) {
+    everySample();
+    again("everySampleAgain");
+}
+
+CASE("tile.packed-formats", 60) {
+    packed();
+    again("packedAgain");
+}
 
 CASE("tile.imageblock", 60) {
     trade();
@@ -295,6 +536,54 @@ fragment float4 show(const threadgroup uint *part [[threadgroup(3)]]) { return f
     });
 }
 
+CASE("tile.indirect-commands") {
+    // The draws on both sides of a tile function are commands: what they keep in a pixel and in its tile is the pass's.
+    id<MTLLibrary> functions = library([everywhere stringByAppendingString:@R"metal(
+struct Kept { uint number [[raster_order_group(0)]]; };
+struct Placed { Kept kept [[imageblock_data]]; };
+fragment Placed place(float4 position [[position]]) { return {{uint(position.x) * 3 + uint(position.y) * 7}}; }
+kernel void gather(imageblock<Kept, imageblock_layout_explicit> block, threadgroup atomic_uint *most [[threadgroup(0)]],
+                   ushort2 at [[thread_position_in_threadgroup]]) {
+    if (all(at == 0)) atomic_store_explicit(most, 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    threadgroup_imageblock Kept *one = block.data(at);
+    atomic_fetch_max_explicit(most, one->number, memory_order_relaxed);
+    one->number += 5;
+}
+fragment float4 show(Kept kept [[imageblock_data]], const threadgroup uint *most [[threadgroup(0)]]) { return float4(kept.number, *most, 0, 1); }
+)metal"]);
+    id<MTLRenderPipelineState> draws[2], gathers = tilePipeline(functions, @"gather", {MTLPixelFormatRGBA32Float});
+    MTLIndirectCommandBufferDescriptor *descriptor = [MTLIndirectCommandBufferDescriptor new];
+    descriptor.commandTypes = MTLIndirectCommandTypeDraw;
+    descriptor.inheritBuffers = YES;
+    descriptor.inheritPipelineState = NO;
+    id<MTLIndirectCommandBuffer> commands = [device newIndirectCommandBufferWithDescriptor:descriptor maxCommandCount:2 options:MTLResourceStorageModeShared];
+    require(commands, @"no indirect command buffer");
+    for (NSUInteger i = 0; i < 2; i++) {
+        MTLRenderPipelineDescriptor *one = renderDescriptor(functions);
+        one.fragmentFunction = function(functions, i ? @"show" : @"place");
+        one.supportIndirectCommandBuffers = YES;
+        draws[i] = pipeline(one);
+        id<MTLIndirectRenderCommand> command = [commands indirectRenderCommandAtIndex:i];
+        [command setRenderPipelineState:draws[i]];
+        [command drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3 instanceCount:1 baseInstance:0];
+    }
+    id<MTLTexture> image = target(640, 480);
+    MTLRenderPassDescriptor *pass = passTo(image);
+    pass.tileWidth = pass.tileHeight = 32;
+    pass.threadgroupMemoryLength = 16;
+    pass.imageblockSampleLength = std::max({draws[0].imageblockSampleLength, draws[1].imageblockSampleLength, gathers.imageblockSampleLength});
+    render(pass, ^(id<MTLRenderCommandEncoder> encoder) {
+        [encoder setThreadgroupMemoryLength:16 offset:0 atIndex:0];
+        [encoder executeCommandsInBuffer:commands withRange:NSMakeRange(0, 1)];
+        dispatchTiles(encoder, gathers);
+        [encoder executeCommandsInBuffer:commands withRange:NSMakeRange(1, 1)];
+    });
+    expectPixels(image, @"each pixel's number, and the greatest of its tile", ^Color(int x, int y) {
+        return {float(x * 3 + y * 7 + 5), float((x / 32 * 32 + 31) * 3 + (y / 32 * 32 + 31) * 7), 0, 1};
+    });
+}
+
 CASE("tile.memoryless") {
     // What such functions are for: two images that never leave the pass, and a light over them. Tiles of 16x16.
     id<MTLLibrary> functions = library([everywhere stringByAppendingString:@R"metal(
@@ -337,6 +626,37 @@ kernel void light(imageblock<Pixel, imageblock_layout_implicit> block, constant 
     expectPixels(image, @"lit twice", ^Color(int x, int y) { return {1 + x + 0.5f, 1 + 1.5f * (y + 0.5f), 1 + 2.5f, 2}; });
 }
 
+CASE("tile.same-pipeline") {
+    // The draws in front of a tile function and behind it share a pipeline, whose fragments take what the vertices say.
+    id<MTLLibrary> functions = library(@R"metal(
+struct Corner { float4 position [[position]]; float2 at; };
+struct Pixel { float4 color [[color(0)]]; };
+vertex Corner v(uint id [[vertex_id]]) { return {cover(id), cover(id).xy}; }
+fragment float4 say(Corner in [[stage_in]]) { return float4(in.at, 1, 1); }
+kernel void scale(imageblock<Pixel, imageblock_layout_implicit> block, ushort2 at [[thread_position_in_threadgroup]]) {
+    Pixel pixel = block.read(at);
+    pixel.color *= 4;
+    block.write(pixel, at);
+}
+)metal");
+    id<MTLRenderPipelineState> says = drawing(functions, @"say", {MTLPixelFormatRGBA32Float}, true);
+    id<MTLRenderPipelineState> scales = tilePipeline(functions, @"scale", {MTLPixelFormatRGBA32Float});
+    for (int i = 0; i < 20; i++) {
+        id<MTLTexture> image = target(width, height);
+        render(passTo(image), ^(id<MTLRenderCommandEncoder> encoder) {
+            draw(encoder, says);
+            dispatchTiles(encoder, scales);
+            draw(encoder, says);
+        });
+        expectPixels(image, @"said twice", ^Color(int x, int y) { return {5 * (2 * (x + 0.5f) / width - 1), 5 * (1 - 2 * (y + 0.5f) / height), 5, 5}; }, 1e-3f);
+    }
+}
+
+CASE("tile.draws-in-a-corner", 60) {
+    corner();
+    again("cornerAgain");
+}
+
 CASE("tile.reduction") {
     // Fewer threads than pixels: each adds up a square of them, and the group its threads, in threadgroup memory.
     id<MTLLibrary> functions = library([everywhere stringByAppendingString:@R"metal(
@@ -361,21 +681,25 @@ kernel void run(imageblock<Pixel, imageblock_layout_implicit> block, device uint
     id<MTLRenderPipelineState> numbers = drawing(functions, @"number", {MTLPixelFormatR32Uint});
     id<MTLRenderPipelineState> sums = tilePipeline(functions, @"run", {MTLPixelFormatR32Uint}, false);
     id<MTLTexture> image = target(256, 128, MTLPixelFormatR32Uint);
-    id<MTLBuffer> out = buffer(sizeof(uint32_t) * 1024);
-    __block uint32_t tileWidth, tileHeight;
-    render(passTo(image), ^(id<MTLRenderCommandEncoder> encoder) {
-        tileWidth = uint32_t(encoder.tileWidth);
-        tileHeight = uint32_t(encoder.tileHeight);
-        draw(encoder, numbers);
-        [encoder setTileBuffer:out offset:0 atIndex:0];
-        [encoder setRenderPipelineState:sums];
-        [encoder dispatchThreadsPerTile:MTLSizeMake(8, 8, 1)];
-    });
-    for (uint32_t i = 0; i < 256 / tileWidth * (128 / tileHeight); i++) {
-        uint32_t want = 0, column = i % (256 / tileWidth) * tileWidth, row = i / (256 / tileWidth) * tileHeight;
-        for (uint32_t y = row; y < row + tileHeight; y++)
-            for (uint32_t x = column; x < column + tileWidth; x++) want += y * 256 + x;
-        if (contents<uint32_t>(out)[i] != want) return mismatch(@"tile %u adds up to %u, not %u", i, contents<uint32_t>(out)[i], want);
+    for (MTLSize side : {MTLSizeMake(32, 32, 1), MTLSizeMake(32, 16, 1), MTLSizeMake(16, 16, 1)}) {
+        id<MTLBuffer> out = buffer(sizeof(uint32_t) * 1024);
+        MTLRenderPassDescriptor *pass = passTo(image);
+        pass.tileWidth = side.width;
+        pass.tileHeight = side.height;
+        render(pass, ^(id<MTLRenderCommandEncoder> encoder) {
+            draw(encoder, numbers);
+            [encoder setTileBuffer:out offset:0 atIndex:0];
+            [encoder setRenderPipelineState:sums];
+            [encoder dispatchThreadsPerTile:MTLSizeMake(8, 8, 1)];
+        });
+        const uint32_t tilesAcross = 256 / side.width;
+        for (uint32_t i = 0; i < tilesAcross * (128 / side.height); i++) {
+            uint32_t want = 0, column = i % tilesAcross * side.width, row = i / tilesAcross * side.height;
+            for (uint32_t y = row; y < row + side.height; y++)
+                for (uint32_t x = column; x < column + side.width; x++) want += y * 256 + x;
+            if (contents<uint32_t>(out)[i] != want)
+                return mismatch(@"tile %u of %lux%lu adds up to %u, not %u", i, side.width, side.height, contents<uint32_t>(out)[i], want);
+        }
     }
 }
 

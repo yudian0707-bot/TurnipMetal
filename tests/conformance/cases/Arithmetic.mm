@@ -204,6 +204,31 @@ kernel void run(device const float2 *given [[buffer(0)]], device float4 *out [[b
     }
 }
 
+CASE("arithmetic.nextafter") {
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.mathMode = MTLMathModeSafe;
+    options.mathFloatingPointFunctions = MTLMathFloatingPointFunctionsPrecise;
+    std::vector<Float2> given = {{0.f, -0.f}, {-0.f, 0.f}, {1, 2}, {1, 0}, {-1, -2}, {-1, 0}};
+    id<MTLBuffer> in = buffer(given), out = buffer(given.size() * sizeof(Float2));
+    dispatch(kernel(library(@R"metal(
+kernel void run(device const float2 *given [[buffer(0)]], device float2 *out [[buffer(1)]], uint at [[thread_position_in_grid]]) {
+    float2 p = given[at];
+    out[at] = float2(nextafter(p.x, p.y), float(nextafter(half(p.x), half(p.y))));
+}
+)metal", options)), MTLSizeMake(given.size(), 1, 1), ^(id<MTLComputeCommandEncoder> encoder) {
+        [encoder setBuffer:in offset:0 atIndex:0];
+        [encoder setBuffer:out offset:0 atIndex:1];
+    });
+    for (size_t i = 0; i < given.size(); ++i) {
+        const auto [x, y] = given[i];
+        const auto [single, narrow] = contents<Float2>(out)[i];
+        // At magnitude one the next half is twice as far away as the previous half.
+        float wanted = x == y ? y : x + std::copysign(y == 0 ? 0x1p-11f : 0x1p-10f, y - x);
+        expect(bitsOf(single) == bitsOf(std::nextafter(x, y)) && bitsOf(narrow) == bitsOf(wanted),
+               @"nextafter(%g, %g) returned %.9g in float and %.9g in half", x, y, single, narrow);
+    }
+}
+
 CASE("arithmetic.conversions") {
     // Of values that need no rounding, whose direction is the device's choice.
     auto halved = [](const Operands &o) { return std::floor(o.x * 16) * 0.0625f; };

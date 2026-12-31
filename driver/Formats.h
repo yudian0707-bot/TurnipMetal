@@ -4,6 +4,8 @@
 #import "MetalSPI.h"
 #include "../shader_abi.h"
 
+#include <vector>
+
 namespace format {
 
 // The formats Metal's public header does not name.
@@ -26,6 +28,8 @@ struct Info {
 const Info &info(MTLPixelFormat);
 // Eight samples of an attachment at most have 512 bits, as tu_formats.cc says.
 inline bool takesSamples(const Info &format, NSUInteger samples) { return samples < 8 || format.blockBytes <= 8; }
+// 16 bits of more than two components, which this GPU's compute functions do not write, as tu_formats.cc says.
+inline bool isPacked(const Info &format) { return format.format >= VK_FORMAT_R4G4B4A4_UNORM_PACK16 && format.format <= VK_FORMAT_A1R5G5B5_UNORM_PACK16; }
 MTLPixelFormat twin(MTLPixelFormat);                   // the same texels with the other transfer function, linear or sRGB; or itself
 
 // How a surface holds a format whose texels are codes, see shader::TextureCodes, or none for one that holds colours.
@@ -48,6 +52,9 @@ void decode(const Coded &, const char *codes, __fp16 (&color)[4]);
 void encode(const Coded &, const __fp16 (&color)[4], char *codes);
 
 VkFormatFeatureFlags2 features(VkPhysicalDevice, VkFormat);
+
+// What the texels of an image of FORMAT can also be seen as: the colours of as many bytes. None for blocks, depth and stencil.
+std::vector<VkFormat> views(VkFormat);
 
 VkFormat vertex(MTLVertexFormat, bool toFloat);        // VK_FORMAT_UNDEFINED: this GPU cannot fetch it for such an attribute
 

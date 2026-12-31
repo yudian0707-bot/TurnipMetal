@@ -6,22 +6,10 @@
 namespace adreno {
 
 // The kernel hands out 16 KiB pages, so a request of two or more wastes little by having its own.
-constexpr VkDeviceSize blockBytes = 256 << 10, largestShared = 32 << 10;
+constexpr VkDeviceSize kernelPage = 16 << 10, blockBytes = 256 << 10, largestShared = 32 << 10;
+// A picture as large as the panel, 3392x2400 of 32 bits, takes 31.2 MiB. A process keeps two of those.
+constexpr VkDeviceSize largestKept = 32 << 20, mostKept = 2 * largestKept;
 constexpr VkDeviceSize cacheLine = 64;                 // of the GPU: neighbours in a block must not share one
-
-static bool allocateWhole(Device *d, VkDeviceSize bytes, VkMemoryPropertyFlags wanted, Allocation *out) {
-    const auto &types = state(d).tu->physical_device->memory;
-    const uint32_t type = std::find(types.types, types.types + types.type_count, wanted) - types.types;
-    if (type == types.type_count)
-        return false;
-    const VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = bytes, .memoryTypeIndex = type};
-    VkDeviceMemory handle;
-    if (vkAllocateMemory(d->handle, &info, nullptr, &handle) != VK_SUCCESS)
-        return false;
-    const tu_device_memory *memory = tu_device_memory_from_handle(handle);
-    *out = {.memory = handle, .bytes = bytes, .address = memory->iova, .contents = memory->bo ? memory->bo->map : nullptr};
-    return true;
-}
 
 static VkMemoryPropertyFlags properties(Storage storage) {
     constexpr VkMemoryPropertyFlags device = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
@@ -36,10 +24,67 @@ static VkMemoryPropertyFlags properties(Storage storage) {
     UNREACHABLE("a storage");
 }
 
+tu_device_memory *Kept::take(std::deque<Piece>::iterator piece) {
+    tu_device_memory *memory = piece->memory;
+    bytes -= memory->size;
+    pieces.erase(piece);
+    return memory;
+}
+
+// The best fit of what is kept, zeroed. More than an eighth too much is no fit.
+static tu_device_memory *takeKept(Device *d, VkDeviceSize bytes, uint32_t type) {
+    Kept &kept = state(d).kept;
+    tu_device_memory *memory;
+    {
+        std::lock_guard lock(kept.mutex);
+        if (kept.pieces.empty())
+            return nullptr;
+        const Jobs::Unfinished unfinished(state(d).jobs);
+        auto best = kept.pieces.end();
+        for (auto one = kept.pieces.begin(); one != kept.pieces.end(); ++one) {
+            const VkDeviceSize has = one->memory->size;
+            if (one->memory->vk.memory_type_index == type && has >= bytes && has <= bytes + bytes / 8 &&
+                (best == kept.pieces.end() || has < best->memory->size) && !unfinished.newest(one->users))
+                best = one;
+        }
+        if (best == kept.pieces.end())
+            return nullptr;
+        memory = kept.take(best);
+    }
+    memset(memory->bo->map, 0, memory->size);
+    return memory;
+}
+
+static bool allocateWhole(Device *d, VkDeviceSize bytes, Storage storage, Allocation *out) {
+    bytes = align64(bytes, kernelPage);
+    // The CPU zeroes what is used again, so it gets to see private memory too.
+    const bool keeps = storage != Storage::Memoryless && bytes <= largestKept;
+    const auto &types = state(d).tu->physical_device->memory;
+    const auto wanted = properties(keeps && storage == Storage::Private ? Storage::Shared : storage);
+    const uint32_t type = std::find(types.types, types.types + types.type_count, wanted) - types.types;
+    if (type == types.type_count)
+        return false;
+    tu_device_memory *memory = keeps ? takeKept(d, bytes, type) : nullptr;
+    if (!memory) {
+        const VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = bytes, .memoryTypeIndex = type};
+        VkDeviceMemory handle;
+        VkResult result = vkAllocateMemory(d->handle, &info, nullptr, &handle);
+        if (result != VK_SUCCESS) {
+            // The kernel may have the memory once nothing is kept.
+            trim(d, {});
+            result = vkAllocateMemory(d->handle, &info, nullptr, &handle);
+        }
+        if (result != VK_SUCCESS)
+            return false;
+        memory = tu_device_memory_from_handle(handle);
+    }
+    *out = {.memory = tu_device_memory_to_handle(memory), .bytes = memory->size, .address = memory->iova,
+            .contents = memory->bo && storage != Storage::Private ? memory->bo->map : nullptr, .since = state(d).jobs.newest()};
+    return true;
+}
+
 static void reuse(Device *d, Pool &pool) {
-    while (!pool.freed.empty() && state(d).jobs.done(pool.freed.front().job)) {
-        const Pool::Range range = pool.freed.front();
-        pool.freed.pop_front();
+    pool.freed.collect(state(d).jobs, [&](const Pool::Range &range) {
         util_vma_heap_free(&range.block->ranges, range.address, range.bytes);
         if (range.block->ranges.free_size == blockBytes && pool.blocks.size() > 1) {
             std::erase(pool.blocks, range.block);
@@ -47,7 +92,7 @@ static void reuse(Device *d, Pool &pool) {
             free(d, range.block->whole);
             delete range.block;
         }
-    }
+    });
 }
 
 static bool allocateRange(Device *d, VkDeviceSize bytes, VkDeviceSize alignment, Storage storage, Allocation *out) {
@@ -64,7 +109,7 @@ static bool allocateRange(Device *d, VkDeviceSize bytes, VkDeviceSize alignment,
     }
     if (!address) {
         Allocation whole;
-        if (!allocateWhole(d, blockBytes, properties(storage == Storage::Cached ? storage : Storage::Shared), &whole))
+        if (!allocateWhole(d, blockBytes, storage == Storage::Cached ? storage : Storage::Shared, &whole))
             return false;
         block = new Block{.whole = whole, .cached = storage == Storage::Cached};
         util_vma_heap_init(&block->ranges, whole.address, blockBytes);
@@ -77,14 +122,19 @@ static bool allocateRange(Device *d, VkDeviceSize bytes, VkDeviceSize alignment,
     char *contents = static_cast<char *>(block->whole.contents) + offset;
     memset(contents, 0, taken);
     *out = {.memory = block->whole.memory, .offset = offset, .bytes = bytes, .address = address,
-            .contents = storage == Storage::Private ? nullptr : contents, .block = block};
+            .contents = storage == Storage::Private ? nullptr : contents, .block = block, .since = state(d).jobs.newest()};
     return true;
 }
 
 static kern_return_t create(Device *d, const GpuBoCreate &request, void *contents, Allocation *out) {
     tu_device *tu = state(d).tu;
     struct tu_bo *bo;
-    if (kern_return_t failed = tu_darwin_create(tu, request, &bo))
+    kern_return_t failed = tu_darwin_create(tu, request, &bo);
+    if (failed == kIOReturnNoMemory || failed == kIOReturnNoResources) {
+        trim(d, {});
+        failed = tu_darwin_create(tu, request, &bo);
+    }
+    if (failed)
         return failed;
     const VkMemoryAllocateInfo info = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = bo->size};
     auto *memory = static_cast<tu_device_memory *>(vk_device_memory_create(&tu->vk, &info, nullptr, sizeof(tu_device_memory)));
@@ -113,8 +163,13 @@ bool allocate(Device *d, VkDeviceSize bytes, VkDeviceSize alignment, Storage sto
     if (storage == Storage::Sparse)
         return create(d, {.bytes = bytes, .source = GpuBoNew, .flags = GpuBoSparse}, nullptr, out) == KERN_SUCCESS;
     if (bytes > largestShared || storage == Storage::Memoryless)
-        return allocateWhole(d, bytes, properties(storage), out);
+        return allocateWhole(d, bytes, storage, out);
     return allocateRange(d, bytes, alignment, storage, out);
+}
+
+static void free(Device *d, const std::vector<tu_device_memory *> &memory) {
+    for (tu_device_memory *one : memory)
+        vkFreeMemory(d->handle, tu_device_memory_to_handle(one), nullptr);
 }
 
 void free(Device *d, const Allocation &allocation) {
@@ -124,7 +179,41 @@ void free(Device *d, const Allocation &allocation) {
     }
     Pool &pool = allocation.block->cached ? state(d).cached : state(d).writeCombined;
     std::lock_guard lock(pool.mutex);
-    pool.freed.push_back({state(d).jobs.newest(), allocation.block, allocation.address, align64(allocation.bytes, cacheLine)});
+    pool.freed.add({allocation.since, state(d).jobs.newest()}, {allocation.block, allocation.address, align64(allocation.bytes, cacheLine)});
+}
+
+bool keep(Device *d, const Allocation &allocation) {
+    if (allocation.block || allocation.bytes > largestKept) {
+        free(d, allocation);
+        return false;
+    }
+    Kept &kept = state(d).kept;
+    std::vector<tu_device_memory *> excess;            // freed without the lock
+    {
+        std::lock_guard lock(kept.mutex);
+        kept.pieces.push_back({tu_device_memory_from_handle(allocation.memory), {allocation.since, state(d).jobs.newest()},
+                               std::chrono::steady_clock::now()});
+        kept.bytes += allocation.bytes;
+        while (kept.bytes > mostKept)
+            excess.push_back(kept.take(kept.pieces.begin()));
+    }
+    free(d, excess);
+    return true;
+}
+
+bool trim(Device *d, std::chrono::nanoseconds age) {
+    Kept &kept = state(d).kept;
+    std::vector<tu_device_memory *> old;
+    bool more;
+    {
+        std::lock_guard lock(kept.mutex);
+        const auto latest = std::chrono::steady_clock::now() - age;
+        while (!kept.pieces.empty() && kept.pieces.front().since <= latest)
+            old.push_back(kept.take(kept.pieces.begin()));
+        more = !kept.pieces.empty();
+    }
+    free(d, old);
+    return more;
 }
 
 bool givePages(Device *d, const Allocation &allocation) {

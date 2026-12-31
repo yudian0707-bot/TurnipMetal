@@ -71,9 +71,16 @@ bool useDescriptors(nir_builder *b, nir_instr *instruction, void *) {
     case nir_intrinsic_image_heap_atomic_swap:
         nir_rewrite_image_intrinsic(image, descriptor(b, image->src[0].ssa), nir_image_intrinsic_type_bindless);
         return true;
-    case nir_intrinsic_image_load: case nir_intrinsic_image_store:         // of an attachment
-        nir_rewrite_image_intrinsic(image, nir_bindless_resource_ir3(b, 32, image->src[0].ssa, .desc_set = shader::attachmentSet), nir_image_intrinsic_type_bindless);
+    case nir_intrinsic_image_load: case nir_intrinsic_image_store: {       // of an attachment
+        nir_def *attachment = nir_bindless_resource_ir3(b, 32, image->src[0].ssa, .desc_set = shader::attachmentSet);
+        // The hardware loads neither samples nor packed colours as it loads images.
+        if (nir_intrinsic_access(image) & ACCESS_NON_WRITEABLE) {
+            const auto dim = nir_intrinsic_image_dim(image);
+            nir_def *coordinate = nir_trim_vector(b, image->src[1].ssa, 3), *sample = dim == GLSL_SAMPLER_DIM_MS ? image->src[2].ssa : nullptr;
+            nir_def_replace(&image->def, nir_txf(b, coordinate, .ms_index = sample, .texture_handle = attachment, .dim = dim, .dest_type = nir_intrinsic_dest_type(image), .is_array = true));
+        } else nir_rewrite_image_intrinsic(image, attachment, nir_image_intrinsic_type_bindless);
         return true;
+    }
     default: return false;
     }
 }

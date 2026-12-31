@@ -167,4 +167,11 @@ inline std::array<uint8_t, 16> astcVoidExtent(const std::array<uint8_t, 4> &colo
     return bytes;
 }
 
+// Bit 9 says that the colour is four half floats. HALVES are their bits.
+inline std::array<uint8_t, 16> astcVoidExtentHdr(const std::array<uint16_t, 4> &halves) {
+    std::array<uint8_t, 16> bytes{0xfc, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
+    for (size_t i = 0; i < 4; i++) bytes[8 + 2 * i] = uint8_t(halves[i]), bytes[9 + 2 * i] = uint8_t(halves[i] >> 8);
+    return bytes;
+}
+
 }  // namespace expect

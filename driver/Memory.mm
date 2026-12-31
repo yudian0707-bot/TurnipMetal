@@ -102,7 +102,9 @@ adreno::Storage storageFor(MTLResourceOptions options, const adreno::Limits &lim
 
 - (void)dealloc {
     if (!_allocation.memory) return;
-    adreno::free(_device->_gpu, _allocation);
+    // Another resource can have it after this one, unless the system may have taken its pages.
+    if (_surface || _bytes || _memoryless || _sparse || _purgeable != MTLPurgeableStateNonVolatile) adreno::free(_device->_gpu, _allocation);
+    else if (adreno::keep(_device->_gpu, _allocation)) [_device trimLater];
     if (_surface) CFRelease(_surface);
     else if (!_bytes && !_sparse) _device->_allocatedBytes -= _allocation.bytes;
     if (_deallocator) _deallocator(_bytes, _length);

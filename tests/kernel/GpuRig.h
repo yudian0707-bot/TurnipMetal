@@ -80,6 +80,9 @@ public:
     void interrupt() {device.completed();device.retired();settle();}
     void settle() {while(HostRunCalls(false)) {}}
     void run() {for(settle();step();)interrupt();}
+    void ticks(unsigned n) {while(n--) {device.tick();settle();}}
+    /* The system is short of memory until every surface that no job names has given its pages back. */
+    void squeeze() {HostMemoryShort(true);ticks(3);HostMemoryShort(false);}
     /* Until the rings are empty, whatever the jobs take, or so many ns went by. */
     void work(uint64_t ns=UINT64_C(20000000000))
     {

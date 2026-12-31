@@ -6,6 +6,9 @@
 namespace {
 enum : uint64_t {PoolAlign=0x10000,Line=UINT64_C(1)<<32};
 constexpr uint64_t alignUp(uint64_t v,uint64_t a) {return (v+a-1)&~(a-1);}
+/* From iova to end, or to where the next table of the last level begins: it has 512 entries. A large surface has a hundred such pieces, and
+ * lock_, which every submission takes, is let go of after each. */
+constexpr uint64_t pieceOf(uint64_t iova,uint64_t end) {const uint64_t next=alignUp(iova+1,512*GpuPageSize);return (next<end?next:end)-iova;}
 
 struct RunCursor {const GpuSpan *span;uint64_t from=0;};   /* the object's part at from, which is in the span or a later one */
 int nextRun(void *cookie,uint64_t offset,uint64_t *physical,uint64_t *bytes)
@@ -32,6 +35,12 @@ constexpr ArmSmmu4KPagedAttrs attrsOf(GpuAccess access)
     return {access.permissions,access.cached?1u:0u,access.cached?3u:2u};   /* inner or outer shareable */
 }
 int samePage(void *physical,uint64_t,uint64_t *run,uint64_t *bytes) {*run=*static_cast<uint64_t *>(physical);*bytes=GpuPageSize;return 0;}
+struct RunsFrom {const ArmSmmu4KPagedRuns &runs;uint64_t from;};
+int laterRun(void *cookie,uint64_t offset,uint64_t *physical,uint64_t *bytes)
+{
+    const auto *r=static_cast<const RunsFrom *>(cookie);
+    return r->runs.run(r->runs.cookie,r->from+offset,physical,bytes);
+}
 }
 
 /* ---- table pages */
@@ -210,30 +219,43 @@ IOReturn GpuSpace::fill(GpuRange *range,const GpuMemory &page,GpuAccess access)
     uint64_t physical=page.spans()[0].physical;
     return mapRuns(range,{&physical,samePage},access);
 }
-/* A refused try reads no run. */
-IOReturn GpuSpace::mapRuns(GpuRange *range,const ArmSmmu4KPagedRuns &runs,GpuAccess access)
+/* done: how much got its pages, before a failure too. */
+IOReturn GpuSpace::put(uint64_t iova,uint64_t bytes,const ArmSmmu4KPagedRuns &runs,const ArmSmmu4KPagedAttrs &attrs,uint64_t *done)
 {
-    if(!range->bytes || range->mapped)return kIOReturnBadArgument;
-    for(;;) {
-        size_t need=0;
+    for(*done=0;*done<bytes;) {
+        const uint64_t at=iova+*done,piece=pieceOf(at,iova+bytes);
+        RunsFrom from={runs,*done};
+        const ArmSmmu4KPagedRuns rest={&from,laterRun};
+        size_t need;
         {
             GpuHeld held(lock_);
             if(!attached_ || dead_)return kIOReturnNotReady;
-            if(ArmSmmu4KPagedNeed(&space_,range->iova,range->bytes,&need)) {fail();return kIOReturnIOError;}
-            ArmSmmu4KPagedReservation tables{};
-            if(need<=free_pages_ && !ArmSmmu4KPagedReserve(&space_,need,&tables)) {
-                range->attrs=attrsOf(access);
-                ArmSmmu4KPagedPlan plan;
-                const ArmSmmu4KStatus status=ArmSmmu4KPagedMap(&space_,&tables,range->iova,range->bytes,&runs,&range->attrs,&plan);
-                ArmSmmu4KPagedCancel(&space_,&tables);
-                if(status) {fail();return kIOReturnIOError;}
-                range->mapped=true;
-                return kIOReturnSuccess;
-            }
+            need=free_pages_;
+            ArmSmmu4KPagedPlan plan;
+            const ArmSmmu4KStatus status=ArmSmmu4KPagedMapFromPool(&space_,&need,at,piece,&rest,&attrs,&plan);
+            if(!status) {*done+=piece;continue;}
+            if(status!=ArmSmmu4KCapacity) {fail();return kIOReturnIOError;}
+            if(need<=free_pages_)return kIOReturnNoMemory;
         }
-        const IOReturn status=grow(need);
+        const IOReturn status=grow(need);              /* the refused try read no run */
         if(status)return status;
     }
+    return kIOReturnSuccess;
+}
+IOReturn GpuSpace::mapRuns(GpuRange *range,const ArmSmmu4KPagedRuns &runs,GpuAccess access)
+{
+    if(!range->bytes || range->mapped)return kIOReturnBadArgument;
+    range->attrs=attrsOf(access);
+    uint64_t done;
+    const IOReturn status=put(range->iova,range->bytes,runs,range->attrs,&done);
+    if(status) {
+        const GpuBindRange some={0,0,uint32_t(done/GpuPageSize)};
+        if(done)cut(range,&some,1);
+        return status;
+    }
+    GpuHeld held(lock_);
+    range->mapped=true;
+    return kIOReturnSuccess;
 }
 /* The page that every hollow range has comes with the first of them. */
 IOReturn GpuSpace::hollow(GpuRange *range)
@@ -259,18 +281,15 @@ IOReturn GpuSpace::rebind(GpuRange *range,const GpuBindRange *pieces,unsigned co
     if(!range->hollow || (memory && !memory->wired()))return kIOReturnBadArgument;
     const ArmSmmu4KPagedAttrs attrs=attrsOf(memory?access:nothing_access_);
     uint64_t nothing=nothing_.spans()[0].physical;
-    cut(range,pieces,count);
-    GpuHeld held(lock_);
+    cut(range,pieces,count);                           /* which leaves the tables */
     for(unsigned i=0;i<count;++i) {
-        if(dead_)return kIOReturnNotReady;
         RunCursor cursor=memory?runsAt(*memory,pieces[i].memory_page*uint64_t(GpuPageSize)):RunCursor{};
         const ArmSmmu4KPagedRuns runs=memory?ArmSmmu4KPagedRuns{&cursor,nextRun}:ArmSmmu4KPagedRuns{&nothing,samePage};
-        ArmSmmu4KPagedReservation none{};              /* cut() left the tables */
-        ArmSmmu4KPagedPlan plan;
-        if(ArmSmmu4KPagedMap(&space_,&none,range->iova+pieces[i].page*uint64_t(GpuPageSize),pieces[i].pages*uint64_t(GpuPageSize),&runs,&attrs,
-            &plan))fail();
+        uint64_t done;
+        const IOReturn status=put(range->iova+pieces[i].page*uint64_t(GpuPageSize),pieces[i].pages*uint64_t(GpuPageSize),runs,attrs,&done);
+        if(status)return status;
     }
-    return dead_?kIOReturnIOError:kIOReturnSuccess;
+    return kIOReturnSuccess;
 }
 /* Under lock_. False: left to settle(). */
 bool GpuSpace::flush(uint64_t iova,uint64_t bytes)
@@ -294,23 +313,25 @@ void GpuSpace::unmap(GpuRange *range)
 /* The pieces have no page, and the TLB knows none for them, when this returns. */
 void GpuSpace::cut(const GpuRange *range,const GpuBindRange *pieces,unsigned count)
 {
+    for(unsigned i=0;i<count;++i) {
+        uint64_t iova=range->iova+pieces[i].page*uint64_t(GpuPageSize);
+        for(const uint64_t end=iova+pieces[i].pages*uint64_t(GpuPageSize);iova<end;) {
+            const uint64_t piece=pieceOf(iova,end);
+            GpuHeld held(lock_);
+            if(dead_)return;
+            ArmSmmu4KPagedPlan plan;
+            if(ArmSmmu4KPagedUnmap(&space_,iova,piece,range->hollow?nullptr:&range->attrs,nullptr,0,&plan)) {fail();return;}
+            iova+=piece;
+        }
+    }
+    /* After the last of them: what the GPU walked to meanwhile goes, too. */
     const GpuBindRange &first=pieces[0],&last=pieces[count-1];
     const uint64_t iova=range->iova+first.page*uint64_t(GpuPageSize),bytes=(uint64_t(last.page)+last.pages-first.page)*GpuPageSize;
     bool flushed;
-    {
-        GpuHeld held(lock_);
-        if(dead_)return;
-        for(unsigned i=0;i<count;++i) {
-            ArmSmmu4KPagedPlan plan;
-            if(ArmSmmu4KPagedUnmap(&space_,range->iova+pieces[i].page*uint64_t(GpuPageSize),pieces[i].pages*uint64_t(GpuPageSize),
-                range->hollow?nullptr:&range->attrs,nullptr,0,&plan)) {fail();return;}
-        }
-        flushed=flush(iova,bytes);
-    }
-    while(!flushed && !walker_.still(walker_.context)) {
+    do {
         GpuHeld held(lock_);
         flushed=dead_ || flush(iova,bytes);
-    }
+    } while(!flushed && !walker_.still(walker_.context));
 }
 void GpuSpace::settle()
 {

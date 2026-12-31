@@ -77,6 +77,7 @@ inline Ram ram;
 /* A VM object. */
 struct Pages {
     static inline Pages *newest;                       /* the last one made */
+    static inline std::vector<const Pages *> wirings;  /* what was wired, one after another */
     uint8_t *bytes;
     size_t logical_bytes;
     std::vector<uint64_t> physical;
@@ -140,7 +141,7 @@ public:
     {
         if(pages->refused)return kIOReturnNoMemory;
         if(pages->read_only && (d?d:direction_)!=kIODirectionOut)return kIOReturnNotWritable;
-        ++pages->wired;
+        if(!pages->wired++)Pages::wirings.push_back(pages.get());
         pages->populate();
         return kIOReturnSuccess;
     }

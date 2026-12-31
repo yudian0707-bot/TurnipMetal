@@ -276,16 +276,19 @@ Texel readCube(const Call &c, const Shape &s, nir_def *slot, nir_alu_type number
     auto *b = c.b();
     nir_def *texel = o.index(), *face = o.index(), *layer = s.array ? o.index() : nullptr, *level = o.at + 1 < c.count() ? o.index() : nir_imm_int(b, 0);
     if (sampler) texel = addressTexel(c, s, slot, texel, level, sampler);
-    nir_def *size = sizeOfLevel(c, s, slot, level);
-    nir_def *at = nir_fadd_imm(b, nir_fdiv(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_u2f32(b, texel), 2), 1), nir_i2f32(b, nir_trim_vector(b, size, 2))), -1);
+    nir_def *size = nir_trim_vector(b, sizeOfLevel(c, s, slot, level), 2), *inside = nir_ball(b, nir_ult(b, texel, size));
+    nir_def *at = nir_fadd_imm(b, nir_fdiv(b, nir_fadd_imm(b, nir_fmul_imm(b, nir_u2f32(b, texel), 2), 1), nir_i2f32(b, size)), -1);
     nir_def *right = nir_channel(b, at, 0), *down = nir_channel(b, at, 1), *left = nir_fneg(b, right), *up = nir_fneg(b, down), *one = nir_imm_float(b, 1), *back = nir_imm_float(b, -1);
     nir_def *directions[] = {nir_vec3(b, one, up, left), nir_vec3(b, back, up, right), nir_vec3(b, right, one, down),
                              nir_vec3(b, right, back, up), nir_vec3(b, right, up, one), nir_vec3(b, left, up, back)};
     nir_def *direction = directions[0];
     for (unsigned i = 1; i < 6; ++i) direction = nir_bcsel(b, nir_ieq_imm(b, face, i), directions[i], direction);
     if (layer) direction = append(b, direction, nir_u2f32(b, layer));
-    return fetch(c, nir_texop_txl, s, number, {nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, slot), nir_tex_src_for_ssa(nir_tex_src_sampler_heap_offset, c.t.plainSampler(VK_FILTER_NEAREST)),
-                                               nir_tex_src_for_ssa(nir_tex_src_coord, direction), nir_tex_src_for_ssa(nir_tex_src_lod, nir_u2f32(b, level))});
+    Texel result = fetch(c, nir_texop_txl, s, number, {nir_tex_src_for_ssa(nir_tex_src_texture_heap_offset, slot), nir_tex_src_for_ssa(nir_tex_src_sampler_heap_offset, c.t.plainSampler(VK_FILTER_NEAREST)),
+                                                       nir_tex_src_for_ssa(nir_tex_src_coord, direction), nir_tex_src_for_ssa(nir_tex_src_lod, nir_u2f32(b, level))});
+    // A direction past the face's edge leads to the face beside it.
+    result.value = nir_bcsel(b, inside, result.value, nir_imm_zero(b, result.value->num_components, result.value->bit_size));
+    return result;
 }
 
 constexpr uint64_t readWrite = 3;                      // the access operand: sample, read, write, read_write
@@ -398,7 +401,7 @@ Value writeSlice(const Call &c) {
     // One thread calls it for all of the threadgroup.
     c.t.repeat(size[1], [&](nir_def *y) {
         c.t.repeat(size[0], [&](nir_def *x) {
-            auto *member = nir_build_deref_cast(b, block.at(b, x, y), block.mode, c.t.stored(type), 0);
+            auto *member = nir_build_deref_cast(b, block.at(b, nir_vec2(b, x, y), nir_imm_int(b, 0)), block.mode, c.t.stored(type), 0);
             i.coordinate = nir_iadd(b, corner, nir_pad_vector_imm_int(b, nir_vec2(b, x, y), 0, 4));
             store(b, i, c.t.load(member, type, 0).def, numberOf(c, type));
         });

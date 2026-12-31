@@ -9,6 +9,7 @@
 #ifndef GPU_MODEL_H
 #define GPU_MODEL_H
 #include "GpuHost.h"
+#include <atomic>
 #include "HostSched.h"
 #include "GpuDevice.h"
 
@@ -22,15 +23,8 @@ protected:
     uint64_t root_=0,discarded_=0;                     /* discarded_: the page the SMMU keeps writes from */
     Leaf walk(uint64_t iova) const
     {
-        uint64_t table=root_,entry=0;
-        for(unsigned level=1;level<=3;++level) {
-            const uint8_t *cpu=ram.at(table);
-            if(!cpu)return {};
-            std::memcpy(&entry,cpu+(iova>>(39-9*level)&511)*8,8);
-            if((entry&3)!=3)return {};
-            table=entry&UINT64_C(0xfffffff000);
-        }
-        return {table,!(entry&0x80)};
+        const uint64_t *at=leaf(iova);
+        return at && (*at&3)==3?Leaf{*at&UINT64_C(0xfffffff000),!(*at&0x80)}:Leaf{};
     }
     void flushPage(uint64_t page) {tlb_.erase(page);if(walk(page).physical)flushed_mapped.push_back(page);}
     IOReturn discard(uint64_t physical)
@@ -64,7 +58,7 @@ public:
     GpuSpace space;
     GpuDevice device;
     bool asleep=false;
-    int holders=0;
+    std::atomic<int> holders=0;
     std::function<void()> recovering;                  /* set: a recovery has the GPU, which still runs until this was called */
     uint64_t cp_ahead=0;                               /* the GPU's counter at 0 of the CPU's clock */
     uint64_t counter(uint64_t at) const {return at*GpuClockTicks/GpuClockNs+cp_ahead;}   /* this host's clock counts nanoseconds */
@@ -77,6 +71,19 @@ public:
     GpuModel() {HostManualCalls(true);}
     void wipe() {}
 
+    /* Where the tables have the page of iova, or null. */
+    uint64_t *leaf(uint64_t iova) const
+    {
+        uint64_t table=root_,*entry=nullptr;
+        for(unsigned level=1;level<=3;++level) {
+            auto *cpu=reinterpret_cast<uint64_t *>(ram.at(table));
+            if(!cpu)return nullptr;
+            entry=cpu+(iova>>(39-9*level)&511);
+            if(level<3 && (*entry&3)!=3)return nullptr;
+            table=*entry&UINT64_C(0xfffffff000);
+        }
+        return entry;
+    }
     /* The physical address the GPU reaches at iova: from the TLB, else the walk; 0 for a fault. */
     uint64_t reach(uint64_t iova,bool write=false)
     {

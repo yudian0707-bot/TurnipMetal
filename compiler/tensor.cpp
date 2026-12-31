@@ -119,7 +119,7 @@ Value init(const Call &c) {
     for (unsigned d = 0; d < rank; ++d) {
         tensor.set(Extent, d, extents[d]);
         tensor.set(Stride, d, strides[d]);
-        tensor.set(Pitch, d, nir_ushr_imm(b, nir_imul_imm(b, strides[d], bits), 3));
+        tensor.set(Pitch, d, bits < 8 ? nir_ushr_imm(b, strides[d], log2) : nir_imul_imm(b, strides[d], bits / 8));
     }
     return {};
 }

@@ -3,22 +3,35 @@
 
 namespace adreno {
 
-bool Jobs::done(uint64_t job) {
-    std::lock_guard lock(mutex);
-    while (!unfinished.empty() && (completed(unfinished.front().queue) >= unfinished.front().value || kernel::lost())) {
-        Queue *queue = unfinished.front().queue;
-        unfinished.pop_front();
-        if (!--queue->unfinished && queue->closed)
-            drop(queue);
+uint64_t Jobs::Unfinished::newest(const Users &users) const {
+    uint64_t newest = 0;
+    for (const Queue *queue : jobs.busy) {
+        const auto after = std::ranges::upper_bound(queue->jobs, users.last, {}, &Queue::Job::number);
+        if (after != queue->jobs.begin()) newest = std::max(newest, after[-1].number);
     }
-    return job + unfinished.size() <= newest();
+    return newest > users.since ? newest : 0;
 }
 
 void Jobs::add(Queue *queue, uint64_t value) {
     std::lock_guard lock(mutex);
-    unfinished.push_back({queue, value});
-    queue->unfinished++;
-    added.fetch_add(1, std::memory_order_release);
+    prune();
+    if (queue->jobs.empty()) busy.push_back(queue);
+    queue->jobs.push_back({value, newest() + 1});
+    added.store(queue->jobs.back().number, std::memory_order_release);
+}
+
+// Queues finish in any order: one may wait for an event while the others go on.
+void Jobs::prune() {
+    std::erase_if(busy, [this](Queue *queue) {
+        const uint64_t done = kernel::lost() ? UINT64_MAX : completed(queue);
+        for (; !queue->jobs.empty() && queue->jobs.front().value <= done; finished++)
+            queue->jobs.pop_front();
+        if (!queue->jobs.empty())
+            return false;
+        if (queue->closed)
+            drop(queue);
+        return true;
+    });
 }
 
 Queue *Jobs::open(tu_device *device) {
@@ -40,7 +53,7 @@ Queue *Jobs::open(tu_device *device) {
 void Jobs::close(Queue *queue) {
     std::lock_guard lock(mutex);
     queue->closed = true;
-    if (!queue->unfinished)
+    if (queue->jobs.empty())
         drop(queue);
 }
 

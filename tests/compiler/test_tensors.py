@@ -17,11 +17,11 @@ def tensor(address, group, extent, stride):
     return lab.Buffer(struct.pack('<Q2I', address, *group) + b''.join(struct.pack('<16I', *row, *[0] * (16 - len(row))) for row in rows))
 
 
-def indices(*values):
-    """An array of private memory with those, at %at."""
+def indices(*values, name='at'):
+    """An array of private memory with those, at %name."""
     n = len(values)
-    return '\n'.join([f'%at = alloca [{n} x i32], align 4'] + [
-        f'%at{d} = getelementptr [{n} x i32], ptr %at, i64 0, i64 {d}\nstore i32 {v}, ptr %at{d}, align 4' for d, v in enumerate(values)])
+    return '\n'.join([f'%{name} = alloca [{n} x i32], align 4'] + [
+        f'%{name}{d} = getelementptr [{n} x i32], ptr %{name}, i64 0, i64 {d}\nstore i32 {v}, ptr %{name}{d}, align 4' for d, v in enumerate(values)])
 
 
 SIZE = """declare i16 @air.get_descriptor_size_tensor(i16, i16)
@@ -103,20 +103,31 @@ store float %twice, ptr addrspace(1) %p, align 4"""
         self.assertEqual([[128 * y + x // 2 for y in range(2) for x in range(6)]], self.run_kernel(
             body, ['i32'], 'declare ptr addrspace(1) @air.get_data_pointer_global_tensor.u.i32.global(ptr addrspace(1), i16, ptr)', bound.address, 12))
 
+    def test_large_private_stride_in_bytes(self):
+        """A float32 plane spans 2**32 bits, but its byte stride fits in 32 bits."""
+        body = f"""%size = call i64 @size()
+%whole = alloca i8, i64 %size, align 8
+{indices(16384, 8192, 2, name='extents')}
+{indices(1, 16384, 16384 * 8192, name='strides')}
+call void @air.init_strided_private_tensor.i32.global(ptr %whole, i16 3, ptr addrspace(1) %t, ptr %extents, ptr %strides, i8 0, ptr addrspace(1) null, i32 0, i8 -1)
+%r0 = call i64 @air.get_stride_bytes_private_tensor.i64(ptr %whole, i16 3, i16 2, i16 0)"""
+        declarations = SIZE + """declare void @air.init_strided_private_tensor.i32.global(ptr, i16, ptr addrspace(1), ptr, ptr, i8, ptr addrspace(1), i32, i8)
+declare i64 @air.get_stride_bytes_private_tensor.i64(ptr, i16, i16, i16)"""
+        got = self.run_kernel(body, ['i64'], declarations, 0, 1, HANDLE.replace('air.tensor', 'air.buffer'))
+        self.assertEqual([[536870912]], got)
+
     def test_made_of_a_pointer_and_sliced(self):
         """The third argument of the kernel is plain memory here, which the function sees as 4 by 3 by 2."""
         data = [float(n) for n in range(64)]
         memory = lab.Buffer(struct.pack('<64f', *data))
-        array = lambda name, values: '\n'.join([f'%{name} = alloca [3 x i32], align 4'] + [
-            f'%{name}{d} = getelementptr [3 x i32], ptr %{name}, i64 0, i64 {d}\nstore i32 {v}, ptr %{name}{d}, align 4' for d, v in enumerate(values)])
         body = f"""%size = call i64 @size()
 %whole = alloca i8, i64 %size, align 8
 %part = alloca i8, i64 %size, align 8
 %last = alloca i8, i64 %size, align 8
-{array('extents', (4, 3, 2))}
-{array('strides', (1, 6, 20))}
-{array('from', (1, 1, '%i'))}
-{array('taken', (2, 2, 1))}
+{indices(4, 3, 2, name='extents')}
+{indices(1, 6, 20, name='strides')}
+{indices(1, 1, '%i', name='from')}
+{indices(2, 2, 1, name='taken')}
 {indices('%i', 1, 0)}
 call void @air.init_strided_private_tensor.i32.global(ptr %whole, i16 3, ptr addrspace(1) %t, ptr %extents, ptr %strides, i8 0, ptr addrspace(1) null, i32 0, i8 -1)
 call void @air.slice_private_tensor_private_tensor.s.i32(ptr %part, ptr %whole, i16 3, ptr %from, ptr %taken)

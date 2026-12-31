@@ -301,6 +301,26 @@ store i32 %v, ptr addrspace(1) %q
 '''
         self.assertEqual([40, 50, 40, -3], run(body, [40, 50, 60, -3], at=3))
 
+    def test_back_by_a_signed_four_bit_index(self):
+        body = '''%i = load i32, ptr addrspace(1) %b
+%n = trunc i32 %i to i4
+%d = sext i4 %n to i64
+%p = getelementptr i32, ptr addrspace(1) %b, i64 %d
+%v = load i32, ptr addrspace(1) %p
+store i32 %v, ptr addrspace(1) %b
+'''
+        self.assertEqual(40, run(body, [40, 15] + [0] * 14 + [99], at=1)[1])
+
+    def test_back_by_a_signed_one_bit_index(self):
+        body = '''%i = load i32, ptr addrspace(1) %b
+%flag = icmp ne i32 %i, 0
+%d = sext i1 %flag to i64
+%p = getelementptr i32, ptr addrspace(1) %b, i64 %d
+%v = load i32, ptr addrspace(1) %p
+store i32 %v, ptr addrspace(1) %b
+'''
+        self.assertEqual(40, run(body, [40, 1, 99], at=1)[1])
+
     def test_back_by_records_of_three_words(self):
         body = '''%i = load i32, ptr addrspace(1) %b
 %d = sext i32 %i to i64
@@ -642,6 +662,382 @@ ret void
             memory = lab.Buffer(bytes(8 * 64))
             lab.dispatch(nir, header, lab.record(header, lab.Heap(), {0: memory.address}), (2, 1, 1), (32, 1, 1))
             self.assertEqual([(9, i) for i in range(64)], list(struct.iter_unpack('<2i', memory.bytes())))
+
+
+class Unrolling(unittest.TestCase):
+    """Constant-count loops over private variables whose bodies exceed LLVM's default threshold."""
+
+    def heavy_body(self, seed, steps=140, tag='h'):
+        """Loop-variant live arithmetic exceeding LLVM's default O2 unroll threshold (150)."""
+        lines, acc = [], seed
+        for n in range(steps):
+            lines.append(f'%{tag}{n} = xor i32 {acc}, {(n + 1) * 0x9e3779b1 & 0x7fffffff}\n%{tag}g{n} = mul i32 %{tag}{n}, 3\n')
+            acc = f'%{tag}g{n}'
+        return ''.join(lines), acc
+
+    def nested_pair_shader(self, loop_md='', extra_in_loop='', extra_before='', extra_after=''):
+        """An alloca i64 indexed as [2 x float] by an inner 2-turn loop inside a runtime loop (how Apple's front end lowers float sum[2] = {0})."""
+        work, acc = self.heavy_body('%seed')
+        md = ', !llvm.loop !90' if loop_md else ''
+        return f'''%x = alloca i64, align 8
+store i64 0, ptr %x, align 8
+%in = load i32, ptr addrspace(1) %b
+%o1 = getelementptr i32, ptr addrspace(1) %b, i64 1
+%nb = load i32, ptr addrspace(1) %o1
+{extra_before}br label %outer
+outer:
+%ib = phi i32 [ 0, %0 ], [ %ibn, %outer_end ]
+br label %loop
+loop:
+%row = phi i64 [ 0, %outer ], [ %next, %loop ]
+%rp = getelementptr i32, ptr addrspace(1) %b, i64 %row
+%rv = load i32, ptr addrspace(1) %rp
+%seed = xor i32 %rv, %ib
+{work}%f = sitofp i32 {acc} to float
+%add = uitofp i64 %row to float
+%val = fadd float %f, %add
+%slot = getelementptr inbounds [2 x float], ptr %x, i64 0, i64 %row
+%old = load float, ptr %slot, align 4
+%sum = fadd float %old, %val
+store float %sum, ptr %slot, align 4
+{extra_in_loop}%next = add nuw nsw i64 %row, 1
+%more = icmp ult i64 %next, 2
+br i1 %more, label %loop, label %outer_end{md}
+outer_end:
+%ibn = add nsw i32 %ib, 1
+%omore = icmp slt i32 %ibn, %nb
+br i1 %omore, label %outer, label %done
+done:
+%p1 = getelementptr inbounds [2 x float], ptr %x, i64 0, i64 1
+%r0 = load float, ptr %x, align 4
+%r1 = load float, ptr %p1, align 4
+%i0 = bitcast float %r0 to i32
+%i1 = bitcast float %r1 to i32
+{extra_after}store i32 %i0, ptr addrspace(1) %b
+store i32 %i1, ptr addrspace(1) %o1
+''', loop_md
+
+    def test_unannotated_loop_over_private_array_unrolls(self):
+        plain, _ = self.nested_pair_shader()
+        disabled, md_dis = self.nested_pair_shader('!90 = distinct !{!90, !{!"llvm.loop.unroll.disable"}}\n')
+        forced, md = self.nested_pair_shader('!90 = distinct !{!90, !{!"llvm.loop.unroll.full"}}\n')
+        self.assertNotEqual(list(compile(plain)[1].codeBytes), list(compile(disabled, md_dis)[1].codeBytes))
+        self.assertEqual(list(compile(plain)[1].codeBytes), list(compile(forced, md)[1].codeBytes))
+
+    def test_unrolls_private_loop_alongside_runtime_indexed_array(self):
+        """Unrolling duplicates a runtime-indexed alloca GEP inside the loop, yet still eliminates one private alloca."""
+        setup = '''%tbl = alloca [4 x i32], align 16
+%t0 = getelementptr [4 x i32], ptr %tbl, i64 0, i64 0
+%t1 = getelementptr [4 x i32], ptr %tbl, i64 0, i64 1
+%t2 = getelementptr [4 x i32], ptr %tbl, i64 0, i64 2
+%t3 = getelementptr [4 x i32], ptr %tbl, i64 0, i64 3
+store i32 10, ptr %t0
+store i32 20, ptr %t1
+store i32 30, ptr %t2
+store i32 40, ptr %t3
+%idx = and i32 %in, 3
+'''
+        in_loop = '''%tp = getelementptr [4 x i32], ptr %tbl, i32 0, i32 %idx
+%tv = load i32, ptr %tp
+%tf = sitofp i32 %tv to float
+%s2 = fadd float %sum, %tf
+store float %s2, ptr %slot, align 4
+'''
+        plain, _ = self.nested_pair_shader('', in_loop, setup)
+        disabled, md_dis = self.nested_pair_shader('!90 = distinct !{!90, !{!"llvm.loop.unroll.disable"}}\n', in_loop, setup)
+        forced, md = self.nested_pair_shader('!90 = distinct !{!90, !{!"llvm.loop.unroll.full"}}\n', in_loop, setup)
+        self.assertNotEqual(list(compile(plain)[1].codeBytes), list(compile(disabled, md_dis)[1].codeBytes))
+        self.assertEqual(list(compile(plain)[1].codeBytes), list(compile(forced, md)[1].codeBytes))
+
+    def test_runtime_loop_does_not_block_private_loop_unroll(self):
+        """An ordinary runtime i32 loop indexing an alloca must not blow the instruction budget for a constant-count loop."""
+        setup = '''%tbl = alloca [4 x i32], align 16
+br label %rt
+rt:
+%k = phi i32 [ 0, %0 ], [ %kn, %rt ]
+%km = and i32 %k, 3
+%tp = getelementptr [4 x i32], ptr %tbl, i32 0, i32 %km
+store i32 %k, ptr %tp
+%kn = add nsw i32 %k, 1
+%rmore = icmp slt i32 %kn, %nb
+br i1 %rmore, label %rt, label %after_rt
+after_rt:
+'''
+        after = '''%tl = getelementptr [4 x i32], ptr %tbl, i32 0, i32 0
+%tv = load i32, ptr %tl
+%i0b = add i32 %i0, %tv
+'''
+        plain, _ = self.nested_pair_shader('', '', setup, after)
+        disabled, md_dis = self.nested_pair_shader('!90 = distinct !{!90, !{!"llvm.loop.unroll.disable"}}\n', '', setup, after)
+        forced, md = self.nested_pair_shader('!90 = distinct !{!90, !{!"llvm.loop.unroll.full"}}\n', '', setup, after)
+        # Replace outer phi predecessor %0 with %after_rt in the generated IR.
+        plain = plain.replace('%ib = phi i32 [ 0, %0 ]', '%ib = phi i32 [ 0, %after_rt ]').replace('store i32 %i0,', 'store i32 %i0b,')
+        disabled = disabled.replace('%ib = phi i32 [ 0, %0 ]', '%ib = phi i32 [ 0, %after_rt ]').replace('store i32 %i0,', 'store i32 %i0b,')
+        forced = forced.replace('%ib = phi i32 [ 0, %0 ]', '%ib = phi i32 [ 0, %after_rt ]').replace('store i32 %i0,', 'store i32 %i0b,')
+        self.assertNotEqual(list(compile(plain)[1].codeBytes), list(compile(disabled, md_dis)[1].codeBytes))
+        self.assertEqual(list(compile(plain)[1].codeBytes), list(compile(forced, md)[1].codeBytes))
+
+    def test_respects_unroll_disable_and_count_pragmas(self):
+        """Explicit unroll.disable and partial unroll.count metadata are not overwritten by llvm.loop.unroll.full."""
+        work, acc = self.heavy_body('%seed')
+
+        def quad_shader(md=''):
+            lmd = ', !llvm.loop !90' if md else ''
+            return f'''%x = alloca [2 x i64], align 16
+store [2 x i64] zeroinitializer, ptr %x, align 16
+%in = load i32, ptr addrspace(1) %b
+%o1 = getelementptr i32, ptr addrspace(1) %b, i64 1
+%nb = load i32, ptr addrspace(1) %o1
+br label %outer
+outer:
+%ib = phi i32 [ 0, %0 ], [ %ibn, %outer_end ]
+br label %loop
+loop:
+%row = phi i64 [ 0, %outer ], [ %next, %loop ]
+%rp = getelementptr i32, ptr addrspace(1) %b, i64 %row
+%rv = load i32, ptr addrspace(1) %rp
+%seed = xor i32 %rv, %ib
+{work}%f = sitofp i32 {acc} to float
+%slot = getelementptr inbounds [4 x float], ptr %x, i64 0, i64 %row
+%old = load float, ptr %slot, align 4
+%sum = fadd float %old, %f
+store float %sum, ptr %slot, align 4
+%next = add nuw nsw i64 %row, 1
+%more = icmp ult i64 %next, 4
+br i1 %more, label %loop, label %outer_end{lmd}
+outer_end:
+%ibn = add nsw i32 %ib, 1
+%omore = icmp slt i32 %ibn, %nb
+br i1 %omore, label %outer, label %done
+done:
+%p1 = getelementptr inbounds [4 x float], ptr %x, i64 0, i64 1
+%p2 = getelementptr inbounds [4 x float], ptr %x, i64 0, i64 2
+%p3 = getelementptr inbounds [4 x float], ptr %x, i64 0, i64 3
+%r0 = load float, ptr %x, align 4
+%r1 = load float, ptr %p1, align 4
+%r2 = load float, ptr %p2, align 4
+%r3 = load float, ptr %p3, align 4
+%s01 = fadd float %r0, %r1
+%s23 = fadd float %r2, %r3
+%sall = fadd float %s01, %s23
+%i0 = bitcast float %sall to i32
+store i32 %i0, ptr addrspace(1) %b
+''', md
+
+        plain, _ = quad_shader()
+        disabled, md_dis = quad_shader('!90 = distinct !{!90, !{!"llvm.loop.unroll.disable"}}\n')
+        counted, md_cnt = quad_shader('!90 = distinct !{!90, !{!"llvm.loop.unroll.count", i32 2}}\n')
+        forced, md_full = quad_shader('!90 = distinct !{!90, !{!"llvm.loop.unroll.full"}}\n')
+        self.assertEqual(list(compile(plain)[1].codeBytes), list(compile(forced, md_full)[1].codeBytes))
+        self.assertNotEqual(list(compile(plain)[1].codeBytes), list(compile(disabled, md_dis)[1].codeBytes))
+        # Partial unroll_count(2) on a 4-trip loop must not be upgraded to full unroll.
+        self.assertNotEqual(list(compile(counted, md_cnt)[1].codeBytes), list(compile(forced, md_full)[1].codeBytes))
+
+    def test_respects_instruction_budget_and_keeps_smaller_candidate(self):
+        """An oversized candidate (> kMostInstructions) is skipped without blocking a small constant-count loop."""
+        big_work, big_acc = self.heavy_body('%bseed', steps=140, tag='bh')
+        small_work, small_acc = self.heavy_body('%sseed', steps=140, tag='sh')
+
+        def budget_shader(small_md='', big_md=''):
+            s_md = ', !llvm.loop !90' if small_md else ''
+            b_md = ', !llvm.loop !91' if big_md else ''
+            decls = small_md + big_md
+            return f'''%big = alloca [32 x i64], align 16
+%small = alloca i64, align 8
+call void @llvm.memset.p0.i64(ptr align 16 %big, i8 0, i64 256, i1 false)
+store i64 0, ptr %small, align 8
+%in = load i32, ptr addrspace(1) %b
+%o1 = getelementptr i32, ptr addrspace(1) %b, i64 1
+%nb = load i32, ptr addrspace(1) %o1
+br label %outer
+outer:
+%ib = phi i32 [ 0, %0 ], [ %ibn, %outer_end ]
+br label %bigloop
+bigloop:
+%j = phi i64 [ 0, %outer ], [ %jn, %bigloop ]
+%j32 = trunc i64 %j to i32
+%bseed = xor i32 %in, %j32
+{big_work}%bf = sitofp i32 {big_acc} to float
+%bslot = getelementptr inbounds [64 x float], ptr %big, i64 0, i64 %j
+%bold = load float, ptr %bslot, align 4
+%bsum = fadd float %bold, %bf
+store float %bsum, ptr %bslot, align 4
+%jn = add nuw nsw i64 %j, 1
+%bmore = icmp ult i64 %jn, 64
+br i1 %bmore, label %bigloop, label %smallloop{b_md}
+smallloop:
+%row = phi i64 [ 0, %bigloop ], [ %next, %smallloop ]
+%rp = getelementptr i32, ptr addrspace(1) %b, i64 %row
+%rv = load i32, ptr addrspace(1) %rp
+%sseed = xor i32 %rv, %ib
+{small_work}%sf = sitofp i32 {small_acc} to float
+%sslot = getelementptr inbounds [2 x float], ptr %small, i64 0, i64 %row
+%sold = load float, ptr %sslot, align 4
+%ssum = fadd float %sold, %sf
+store float %ssum, ptr %sslot, align 4
+%next = add nuw nsw i64 %row, 1
+%smore = icmp ult i64 %next, 2
+br i1 %smore, label %smallloop, label %outer_end{s_md}
+outer_end:
+%ibn = add nsw i32 %ib, 1
+%omore = icmp slt i32 %ibn, %nb
+br i1 %omore, label %outer, label %done
+done:
+%sp1 = getelementptr inbounds [2 x float], ptr %small, i64 0, i64 1
+%bp63 = getelementptr inbounds [64 x float], ptr %big, i64 0, i64 63
+%r0 = load float, ptr %small, align 4
+%r1 = load float, ptr %sp1, align 4
+%b0 = load float, ptr %big, align 4
+%b63 = load float, ptr %bp63, align 4
+%s01 = fadd float %r0, %r1
+%b063 = fadd float %b0, %b63
+%tot = fadd float %s01, %b063
+%i0 = bitcast float %tot to i32
+store i32 %i0, ptr addrspace(1) %b
+''', decls
+
+        plain, d_plain = budget_shader()
+        both_disabled, d_both = budget_shader('!90 = distinct !{!90, !{!"llvm.loop.unroll.disable"}}\n',
+                                              '!91 = distinct !{!91, !{!"llvm.loop.unroll.disable"}}\n')
+        big_disabled, d_big = budget_shader('', '!91 = distinct !{!91, !{!"llvm.loop.unroll.disable"}}\n')
+        # Small 2-trip loop unrolls, oversized 64-trip loop (> 8192 IR instructions) does not.
+        self.assertNotEqual(list(compile(plain, d_plain)[1].codeBytes), list(compile(both_disabled, d_both)[1].codeBytes))
+        self.assertEqual(list(compile(plain, d_plain)[1].codeBytes), list(compile(big_disabled, d_big)[1].codeBytes))
+
+    def test_leaves_room_for_marked_loops(self):
+        """The marked loop takes 6400 of the 8192 instructions, wherever it stands. The other would take 2000."""
+        marked, last = self.heavy_body('%mword', steps=50, tag='m')
+        other, sum_ = self.heavy_body('%oword', steps=500, tag='o')
+
+        def shader(first, second, options):
+            loops = {'m': (64, marked, last, '!90'), 'o': (2, other, sum_, '!91')}
+            text, before = '''%mx = alloca [32 x i64]
+%ox = alloca i64
+call void @llvm.memset.p0.i64(ptr %mx, i8 0, i64 256, i1 false)
+call void @llvm.memset.p0.i64(ptr %ox, i8 0, i64 8, i1 false)
+%word = load i32, ptr addrspace(1) %b
+br label %turn
+turn:
+%t = phi i32 [ 0, %0 ], [ %tnext, %end ]
+br label %''' + first + '\n', '%turn'
+            for name, after in ((first, second), (second, 'end')):
+                turns, work, value, option = loops[name]
+                text += f'''{name}:
+%{name}i = phi i32 [ 0, {before} ], [ %{name}next, %{name} ]
+%{name}word = add i32 %t, %{name}i
+{work}%{name}slot = getelementptr [{turns} x i32], ptr %{name}x, i32 0, i32 %{name}i
+%{name}old = load i32, ptr %{name}slot
+%{name}sum = add i32 %{name}old, {value}
+store i32 %{name}sum, ptr %{name}slot
+%{name}next = add nuw nsw i32 %{name}i, 1
+%{name}more = icmp ult i32 %{name}next, {turns}
+br i1 %{name}more, label %{name}, label %{after}{f', !llvm.loop {option}' if option in options else ''}
+'''
+                before = f'%{name}'
+            return text + '''end:
+%tnext = add i32 %t, 1
+%tmore = icmp ult i32 %tnext, %word
+br i1 %tmore, label %turn, label %done
+done:
+%mlast = getelementptr [64 x i32], ptr %mx, i32 0, i32 63
+%olast = getelementptr [2 x i32], ptr %ox, i32 0, i32 1
+%mv = load i32, ptr %mlast
+%ov = load i32, ptr %olast
+%all = add i32 %mv, %ov
+store i32 %all, ptr addrspace(1) %b
+''', options
+
+        full = '!90 = distinct !{!90, !{!"llvm.loop.unroll.full"}}\n'
+        for order in ('mo', 'om'):
+            with self.subTest(order=order):
+                sizes = [compile(*shader(*order, full + option))[1].codeBytes[0] for option in ('', '!91 = distinct !{!91, !{!"llvm.loop.unroll.disable"}}\n')]
+                self.assertEqual(*sizes)
+
+    def test_skipped_retry_does_not_mutate_takes_commands_module(self):
+        """When retry unrolls a forced loop without eliminating any indexed alloca, codeBytes[1] must still match the unmutated module."""
+        work, acc = self.heavy_body('%sseed', steps=140, tag='ch')
+
+        def make_ir(small_md=''):
+            lmd = ', !llvm.loop !90' if small_md else ''
+            return air.assemble(f'''{DECLARATIONS}{small_md}
+define void @test(ptr addrspace(1) %b) {{
+%tbl = alloca [4 x i32], align 16
+call void @llvm.memset.p0.i64(ptr align 16 %tbl, i8 0, i64 16, i1 false)
+%in = load i32, ptr addrspace(1) %b
+%o1 = getelementptr i32, ptr addrspace(1) %b, i64 1
+%nb = load i32, ptr addrspace(1) %o1
+%idx = and i32 %in, 3
+%tp = getelementptr [4 x i32], ptr %tbl, i32 0, i32 %idx
+store i32 %in, ptr %tp
+br label %outer
+outer:
+%ib = phi i32 [ 0, %0 ], [ %ibn, %outer_end ]
+%oacc = phi i32 [ %in, %0 ], [ %anext, %outer_end ]
+br label %small
+small:
+%i = phi i32 [ 0, %outer ], [ %inext, %small ]
+%acc = phi i32 [ %oacc, %outer ], [ %anext, %small ]
+%sseed = xor i32 %acc, %i
+{work}%anext = xor i32 {acc}, %ib
+%inext = add nuw nsw i32 %i, 1
+%more = icmp ult i32 %inext, 2
+br i1 %more, label %small, label %outer_end{lmd}
+outer_end:
+%ibn = add nsw i32 %ib, 1
+%omore = icmp slt i32 %ibn, %nb
+br i1 %omore, label %outer, label %done
+done:
+%tv = load i32, ptr %tp
+%res = add i32 %anext, %tv
+store i32 %res, ptr addrspace(1) %b
+ret void
+}}
+!air.kernel = !{{!0}}
+!0 = !{{ptr @test, !{{}}, !{{!{{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write"}}}}}}
+''')
+
+        _, full_hdr = lab.compile(make_ir('!90 = distinct !{!90, !{!"llvm.loop.unroll.full"}}\n'), lab.COMPUTE, takes_commands=True)
+        _, dis_hdr = lab.compile(make_ir('!90 = distinct !{!90, !{!"llvm.loop.unroll.disable"}}\n'), lab.COMPUTE, takes_commands=True)
+        self.assertEqual(full_hdr.codeBytes[0], dis_hdr.codeBytes[0])
+        self.assertEqual(full_hdr.codeBytes[1], dis_hdr.codeBytes[1])
+
+    def test_what_is_refused_unrolled_compiles_as_it_is(self):
+        """The three bytes written at once become an integer of 24 bits when the variable goes, which the compiler has no conversion to."""
+        work, acc = self.heavy_body('%seed')
+        body = f'''%x = alloca i64, align 8
+store i64 0, ptr %x
+%three = load <3 x i8>, ptr addrspace(1) %b
+%o1 = getelementptr i32, ptr addrspace(1) %b, i64 1
+%turns = load i32, ptr addrspace(1) %o1
+br label %outer
+outer:
+%turn = phi i32 [ 0, %0 ], [ %after, %end ]
+br label %loop
+loop:
+%row = phi i64 [ 0, %outer ], [ %next, %loop ]
+%rp = getelementptr i32, ptr addrspace(1) %b, i64 %row
+%word = load i32, ptr addrspace(1) %rp
+%seed = xor i32 %word, %turn
+{work}%byte = trunc i32 {acc} to i8
+%at = add i64 %row, 3
+%slot = getelementptr i8, ptr %x, i64 %at
+%old = load i8, ptr %slot
+%sum = add i8 %old, %byte
+store i8 %sum, ptr %slot
+%next = add nuw nsw i64 %row, 1
+%more = icmp ult i64 %next, 2
+br i1 %more, label %loop, label %end, !llvm.loop !90
+end:
+%after = add i32 %turn, 1
+%again = icmp slt i32 %after, %turns
+br i1 %again, label %outer, label %done
+done:
+store <3 x i8> %three, ptr %x
+%all = load i64, ptr %x
+store i64 %all, ptr addrspace(1) %b
+'''
+        disabled, forced = (run(body, [0x11223344, 7], f'!90 = distinct !{{!90, !{{!"llvm.loop.unroll.{option}"}}}}\n') for option in ('disable', 'full'))
+        self.assertEqual(disabled, forced)
 
 
 if __name__ == '__main__':

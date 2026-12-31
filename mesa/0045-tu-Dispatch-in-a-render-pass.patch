@@ -11,17 +11,17 @@ tu6_emit_descriptor_sets() emit for compute goes to draw_cs as well, and
 the render mode stays that of the pass.
 
 The commands are the same for every tile, so the CP writes to memory which
-blocks of the pass a tile consists of, as the arguments of an indirect
-dispatch.  The color attachments are storage images in a descriptor set of
+blocks of the pass a tile consists of, in every layer, as the arguments of
+an indirect dispatch.  The color attachments are storage images in a descriptor set of
 their own, whose descriptors lead to GMEM or to system memory just as those
 of input attachments do.  Loads, stores and draw_cs may no longer depend on
 a tile having geometry.
 
 Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
 ---
- src/freedreno/vulkan/tu_cmd_buffer.cc | 287 ++++++++++++++++++++------
+ src/freedreno/vulkan/tu_cmd_buffer.cc | 291 ++++++++++++++++++++------
  src/freedreno/vulkan/tu_cmd_buffer.h  |  30 +++
- 2 files changed, 256 insertions(+), 61 deletions(-)
+ 2 files changed, 260 insertions(+), 61 deletions(-)
 
 diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
 --- a/src/freedreno/vulkan/tu_cmd_buffer.cc
@@ -212,7 +212,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 +   assert(area.offset.x % width == 0 && area.offset.y % height == 0);
 +
 +   struct tu_pass_blocks blocks = {
-+      .count = { 0, 0, 1 },
++      .count = { 0, 0, fb->layers },
 +      .first = { area.offset.x / width, area.offset.y / height },
 +   };
 +   blocks.count[0] =
@@ -363,12 +363,8 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
        cmd->state.dirty |= TU_CMD_DIRTY_COMPUTE_DESC_SETS;
     }
  
-@@ -10640,9 +10762,12 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
-    if (emit_instrlen_workaround) {
-       tu_cs_emit_regs(cs, A6XX_SP_PS_INSTR_SIZE(shader->variant->instrlen));
+@@ -10642,7 +10764,8 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
        tu_emit_event_write<CHIP>(cmd, cs, FD_LABEL);
-+      if (in_pass)
-+         cmd->state.dirty |= TU_CMD_DIRTY_DRAW_STATE;
     }
  
 -   cmd->device->autotune->emit_reset_rp_hash_draw_state(cmd, cs);
@@ -377,7 +373,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
  
     /* The CP does not read past a dispatch until the one before has started
      * all its workgroups, and can leave that one in the middle for another
-@@ -10656,7 +10781,8 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+@@ -10656,7 +10779,8 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
     /* TODO: We could probably flush less if we add a compute_flush_bits
      * bitfield.
      */
@@ -387,7 +383,7 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
  
     /* note: no reason to have this in a separate IB */
     tu_cs_emit_state_ib(cs, tu_emit_consts<CHIP>(cmd, true));
-@@ -10670,7 +10796,9 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+@@ -10670,7 +10794,9 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
  
     cmd->state.dirty &= ~TU_CMD_DIRTY_COMPUTE_DESC_SETS;
  
@@ -432,13 +428,14 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
     }
  
     /* For the workaround above, because it's using the "wrong" context for
-@@ -10889,6 +11022,43 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
+@@ -10889,6 +11022,50 @@ tu_dispatch(struct tu_cmd_buffer *cmd,
  }
  TU_GENX(tu_dispatch);
  
 +/* Dispatches in a pass that tu_set_pass_blocks() was called for, a workgroup
-+ * for each block. Draws in front of it are done before that, and those behind
-+ * it wait. The shader finds the attachments in TU_ATTACHMENTS_SET.
++ * for each block of each layer. Draws in front of it are done before that, and
++ * those behind it wait. The shader finds the attachments in
++ * TU_ATTACHMENTS_SET.
 + */
 +template <chip CHIP>
 +void
@@ -450,6 +447,12 @@ diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd
 +                           TU_CMD_FLAG_WAIT_FOR_IDLE;
 +
 +   tu_emit_cache_flush_renderpass<CHIP>(cmd);
++
++   /* The CP keeps the states of draws that it skips, as they are not in this
++    * tile, and would write them over the state of the dispatch. That changes
++    * registers of draws too, so those behind it set all their states again.
++    */
++   tu_disable_draw_states(cmd, &cmd->draw_cs);
 +
 +   tu_cond_exec_start(&cmd->draw_cs, CP_COND_REG_EXEC_0_MODE(RENDER_MODE) |
 +                                     CP_COND_REG_EXEC_0_GMEM |

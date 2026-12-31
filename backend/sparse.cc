@@ -9,7 +9,8 @@ namespace adreno {
 
 static uint64_t handleOf(const Allocation &allocation) { return tu_darwin_handle(tu_device_memory_from_handle(allocation.memory)->bo); }
 
-uint64_t bindPages(Device *d, Queue *queue, const Allocation &addresses, const Allocation *memory, std::vector<PageBinding> pages) {
+uint64_t bindPages(Device *d, Queue *queue, const Allocation &addresses, Allocation *memory, std::vector<PageBinding> pages) {
+    if (memory) memory->since = 0;
     constexpr size_t most = (GpuMaxInput - sizeof(GpuBind)) / sizeof(GpuBindRange);
     struct { GpuBind bind; GpuBindRange ranges[most]; } request;
     request.bind = {.queue = queue->kernel.handle, .bo = handleOf(addresses), .memory = memory ? handleOf(*memory) : 0};

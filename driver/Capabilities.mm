@@ -24,6 +24,7 @@ constexpr uint32_t threadgroupMemory = 32768;          // the A740's cs_shared_m
 MTLDeviceLimits limitsFor(const adreno::Device *gpu) {
     return {
         .maxFramebufferStorageBits = 1024,
+        .maxTileBuffers = 31, .maxTileTextures = 128, .maxTileSamplers = 16, .maxTileInlineDataSize = 4096,
         .maxColorAttachments = 8, .maxVertexAttributes = 31,
         .maxVertexBuffers = 31, .maxVertexTextures = 128, .maxVertexSamplers = 16, .maxVertexInlineDataSize = 4096, .maxInterpolants = 32,
         .maxFragmentBuffers = 31, .maxFragmentTextures = 128, .maxFragmentSamplers = 16, .maxFragmentInlineDataSize = 4096,

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "GpuSurfaceCache.h"
+#include <IOKit/IOBufferMemoryDescriptor.h>
 #include <libkern/c++/OSObject.h>
 
 /* IOSurface.kext's exported members, called with the object first. A surface's current device cache is the one whose device wrote it last.
@@ -10,9 +11,9 @@ using DeviceCacheControl=void (*)(void *accelerator,IOSurfaceDeviceCache *,unsig
 #ifndef GPU_HOST_TEST
 static_assert(__builtin_ptrauth_type_discriminator(DeviceCacheControl)==0xf8d7,"IOSurfaceDeviceCache::wait authenticates the pointer with it");
 #endif
-/* wait(), accelRelease(), signalEventOperation(): called without the surface's lock, which the last release of a cache takes. free() and purge(),
- * 4 and 5, come with it held. */
-enum : unsigned {CacheWait=2,CacheRelease=3,CacheSignal=9};
+/* wait(), accelRelease(), unpurge(), setPurgeable() with the memory's new state, signalEventOperation(): called without the surface's lock,
+ * which the last release of a cache takes. free() and purge(), 4 and 5, come with it held. */
+enum : unsigned {CacheWait=2,CacheRelease=3,CacheUnpurge=6,CacheSetPurgeable=7,CacheSignal=9};
 struct CacheSignalRequest {uint64_t operation,value;IOSurfaceSharedEvent *event;IOReturn result;};
 /* Retained, and in the surface's list of caches: IOSurface::setPurgeable takes for granted that the current one is, and releases one that is not
  * under the lock its release takes. withSurfaceBufferOnAccelerator() makes a cache without listing it. */
@@ -31,6 +32,8 @@ void control(void *,IOSurfaceDeviceCache *cache,unsigned operation,unsigned long
     GpuRun run{};
     if(operation==CacheWait)gDevice->waitSurface(cache,UINT64_MAX,&run);
     else if(operation==CacheRelease)reinterpret_cast<OSObject *>(cache)->release();
+    else if(operation==CacheUnpurge || (operation==CacheSetPurgeable && argument!=kIOMemoryPurgeableKeepCurrent))
+        gDevice->surfacePurgeable(cache,operation==CacheSetPurgeable && argument!=kIOMemoryPurgeableNonVolatile);
     else if(operation==CacheSignal) {
         auto *signal=reinterpret_cast<CacheSignalRequest *>(argument);
         signal->result=gDevice->waitSurface(cache,UINT64_MAX,&run);

@@ -291,6 +291,9 @@ uint64_t HostDelayed(void)
     return gDelayed;
 }
 
+static bool gMemoryShort=false;                        /* set while no call runs */
+void HostMemoryShort(bool on) {gMemoryShort=on;}
+bool GpuMemoryShort(void) {return gMemoryShort;}
 bool HostLastExact(void)
 {
     std::lock_guard<std::mutex> g(lock());

@@ -1105,7 +1105,7 @@ static void surfaceWritingQuery()
     Client a(rig,"app"),s(rig,"server",true);
     IOSurface *const surfA=Rig::surface(1,Page,{&a.task,&s.task});
     IOSurface *const surfB=Rig::surface(2,Page,{&a.task,&s.task});
-    const auto sa=s.import(1),sb=s.import(2);
+    const auto sa=s.import(1);(void)s.import(2);
     const auto sq=s.queue(),aq=a.queue();
     const auto gate=a.event();
     const void *const onlyA[1]={static_cast<OSObject *>(surfA)};

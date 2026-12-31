@@ -1116,7 +1116,7 @@ static void surfaceWritingQuery()
     rig.settle();
     CHECK(!rig.device.surfacesWriting(both,2) && !rig.device.anyWriting());
     for(unsigned i=0;i<3;++i) {rig.device.tick();rig.settle();}
-    CHECK(!surfA->memory->wired && !surfB->memory->wired);
+    CHECK(!surfA->memory->pages->wired && !surfB->memory->pages->wired);
 
     /* 1. Cold-surface write: job is still in scheduler_.pending_ waiting for worker_ (0 jobs on ring). */
     s.submit(sq.handle,{{s.ib(1)},{{sa.handle,GpuSurfaceWrite,0}}});

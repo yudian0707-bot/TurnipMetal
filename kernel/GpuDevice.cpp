@@ -303,7 +303,12 @@ IOReturn GpuDevice::resolveLocked(GpuConnection *c,GpuJob *job,const GpuSubmit &
         const auto use=read<GpuSurfaceUse>(at);
         const GpuHandleEntry *e=entryLocked(c,use.bo,1u<<GpuHandleEntry::Surface);
         if(!e || use.zero || !use.access || use.access&~unsigned(GpuSurfaceRead|GpuSurfaceWrite))return kIOReturnBadArgument;
-        job->surface()[use.access&GpuSurfaceWrite?job->writes++:request.surfaces-++reads]=e->surface;
+        if(use.access&GpuSurfaceWrite) {
+            job->surface()[job->writes++]=e->surface;
+            ++e->surface->held_writes;
+        } else {
+            job->surface()[request.surfaces-++reads]=e->surface;
+        }
         ++e->surface->jobs;
     }
     return pointsLocked(c,job,at)?kIOReturnSuccess:kIOReturnBadArgument;
@@ -357,6 +362,8 @@ GpuJob *GpuDevice::lineUpLocked(GpuJobList &released)
     jobs.add(released);
     while(GpuJob *job=jobs.pop()) {
         if((job->held_by=missing(job))) {job->held_by->held.add(job);continue;}
+        job->lined=true;
+        for(unsigned i=0;i<job->writes;++i)--job->surface()[i]->held_writes;
         if(!job->skipped) {
             for(unsigned i=0;i<job->surfaces;++i) {
                 GpuSurface *s=job->surface()[i];
@@ -410,6 +417,9 @@ void GpuDevice::mark(GpuJob *job)
 }
 void GpuDevice::letGoLocked(GpuJob *job)
 {
+    if(!job->lined) {
+        for(unsigned i=0;i<job->writes;++i)if(GpuSurface *s=job->surface()[i])--s->held_writes;
+    }
     for(unsigned i=0;i<job->surfaces;++i)if(GpuSurface *s=job->surface()[i]) {
         if(!--s->jobs)s->idle_since=ticks_;
     }

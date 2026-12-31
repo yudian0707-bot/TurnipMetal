@@ -57,7 +57,7 @@ struct GpuSurface {
     GpuMemory memory;
     GpuRange range;
     void *watch=nullptr;
-    uint32_t handles=0,jobs=0;                         /* unfinished jobs that name it, and one while its pages are Asked or Leaving */
+    uint32_t handles=0,jobs=0,held_writes=0;           /* unfinished jobs that name it, one while Asked/Leaving, and unlined writes */
     GpuSurfacePages pages=GpuSurfacePages::Cold;
     bool for_render_server=false;                      /* it asked for them, too */
     uint32_t idle_since=0;                             /* the tick its last job ended in */
@@ -131,6 +131,10 @@ public:
     /* For the other drivers: returns once the GPU's last write of the surface, of those submitted by now, is done. surface: or
      * its watch. run becomes that write's when it ended later than the run there. */
     IOReturn waitSurface(const void *surface,uint64_t deadline,GpuRun *run);
+    /* Non-blocking display scanout check: true if any submitted write to one of the named surfaces (or any job at all for
+     * anyWriting) has not yet completed on the GPU, including jobs still waiting for cold pages or timeline dependencies. */
+    bool surfacesWriting(const void *const *surfaces,uint32_t count);
+    bool anyWriting();
 
     /* The fence interrupt. */
     void completed() {if(started_)scheduler_.complete();}

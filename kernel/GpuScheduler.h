@@ -16,6 +16,7 @@ struct GpuJob {
     uint64_t value=0;                                  /* the queue's value once it is done */
     uint32_t context=0,seq=0;                          /* the GPU state it runs in; the ring's number for it */
     bool desktop=false;                                /* the render server's */
+    bool lined=false;                                  /* reached lineUpLocked (no longer counted in held_writes) */
     GpuTimeline *held_by=nullptr;                      /* not in the line yet: on this timeline's list */
     GpuJob *next_marked=nullptr;                       /* jobs whose surfaces one thread marks */
     bool marking=false;                                /* that is not done: not on the ring yet */

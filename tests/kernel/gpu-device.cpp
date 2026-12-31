@@ -1099,10 +1099,66 @@ static void hybridKernelMemory()
     sqe.release();
 }
 
+static void surfaceWritingQuery()
+{
+    Rig rig;
+    Client a(rig,"app"),s(rig,"server",true);
+    IOSurface *const surfA=Rig::surface(1,Page,{&a.task,&s.task});
+    IOSurface *const surfB=Rig::surface(2,Page,{&a.task,&s.task});
+    const auto sa=s.import(1),sb=s.import(2);
+    const auto sq=s.queue(),aq=a.queue();
+    const auto gate=a.event();
+    const void *const onlyA[1]={static_cast<OSObject *>(surfA)};
+    const void *const onlyB[1]={static_cast<OSObject *>(surfB)};
+    const void *const both[2]={static_cast<OSObject *>(surfA),static_cast<OSObject *>(surfB)};
+
+    /* Initial import runs worker_ on settle(); let surfA cool back to Cold (IdleTicks=2). */
+    rig.settle();
+    CHECK(!rig.device.surfacesWriting(both,2) && !rig.device.anyWriting());
+    for(unsigned i=0;i<3;++i) {rig.device.tick();rig.settle();}
+    CHECK(!surfA->memory->wired && !surfB->memory->wired);
+
+    /* 1. Cold-surface write: job is still in scheduler_.pending_ waiting for worker_ (0 jobs on ring). */
+    s.submit(sq.handle,{{s.ib(1)},{{sa.handle,GpuSurfaceWrite,0}}});
+    CHECK(rig.onRing()==0);
+    CHECK(rig.device.surfacesWriting(onlyA,1));
+    CHECK(!rig.device.surfacesWriting(onlyB,1));
+    CHECK(rig.device.surfacesWriting(both,2));
+    CHECK(rig.device.anyWriting());
+    /* Once worker_ wires surfA and places the job, it is still busy until the GPU retires it. */
+    rig.settle();
+    CHECK(rig.onRing()==1 && rig.device.surfacesWriting(onlyA,1));
+    CHECK(rig.step());
+    /* surfacesWriting() calls scheduler_.complete() itself, so it clears immediately without waiting for retired(). */
+    CHECK(!rig.device.surfacesWriting(onlyA,1));
+    rig.interrupt();
+    CHECK(!rig.device.anyWriting());
+
+    /* 2. Held/unlined write waiting on an unsignaled event: held_writes keeps surfB busy, not surfA. */
+    a.submit(aq.handle,{{a.ib(2)},{{a.import(2).handle,GpuSurfaceWrite,0}},{{gate.handle,1}}});
+    rig.settle();
+    CHECK(rig.onRing()==0);
+    CHECK(!rig.device.surfacesWriting(onlyA,1));
+    CHECK(rig.device.surfacesWriting(onlyB,1));
+    CHECK(rig.device.anyWriting());
+    /* Signal gate -> job lines up and runs -> clears on completion. */
+    CHECK(!rig.device.signal(a.c,{gate.handle,1}));
+    rig.run();
+    CHECK(!rig.device.surfacesWriting(onlyB,1) && !rig.device.anyWriting());
+
+    /* 3. Skipped held writer when client closes: held_writes must unwind cleanly to 0. */
+    const auto never=a.event();
+    a.submit(aq.handle,{{a.ib(3)},{{a.import(1).handle,GpuSurfaceWrite,0}},{{never.handle,1}}});
+    CHECK(rig.device.surfacesWriting(onlyA,1));
+    a.quit();
+    rig.run();
+    CHECK(!rig.device.surfacesWriting(onlyA,1) && !rig.device.anyWriting());
+}
+
 int main()
 {
     std::setvbuf(stdout,nullptr,_IONBF,0);
-    memory();hybridKernelMemory();closing();imports();budget();purgeable();purgeRace();surfaces();surfacePages();
+    memory();hybridKernelMemory();closing();imports();budget();purgeable();purgeRace();surfaces();surfacePages();surfaceWritingQuery();
     order();surfaceOrder();promises();governor();limits();fairness();desktop();awaited();across();zeros();cpuLocks();surfacePurge();waiting();sharedEvents();dying();
     recoveryOfQueues();skippedWriter();recoveryLimits();recovery();recoveryOfBoth();endless();lostWriters();asleep();recovering();refusals();clocks();
     HostShutdown();

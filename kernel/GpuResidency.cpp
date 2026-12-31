@@ -346,6 +346,32 @@ IOReturn GpuDevice::waitSurface(const void *surface,uint64_t deadline,GpuRun *ru
     written.timeline->release();
     return status;
 }
+bool GpuDevice::surfacesWriting(const void *const *surfaces,uint32_t count)
+{
+    if(!started_ || lost() || !surfaces || !count)return false;
+    scheduler_.complete();
+    GpuHeld held(lock_);
+    for(uint32_t i=0;i<count;++i) {
+        const void *target=surfaces[i];
+        if(!target)continue;
+        for(const GpuSurface *s=surfaces_;s;s=s->next) {
+            if(s->surface!=target && s->watch!=target)continue;
+            if(s->held_writes || (s->written.timeline && s->written.timeline->reached()<s->written.value))return true;
+            break;
+        }
+    }
+    return false;
+}
+bool GpuDevice::anyWriting()
+{
+    if(!started_ || lost())return false;
+    scheduler_.complete();
+    if(scheduler_.pending() || scheduler_.running())return true;
+    GpuHeld held(lock_);
+    for(const GpuSurface *s=surfaces_;s;s=s->next)
+        if(s->held_writes || (s->written.timeline && s->written.timeline->reached()<s->written.value))return true;
+    return false;
+}
 
 /* ---- giving back */
 

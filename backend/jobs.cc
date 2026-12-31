@@ -37,8 +37,14 @@ void Jobs::prune() {
 Queue *Jobs::open(tu_device *device) {
     auto *queue = new Queue{};
     if (kernel::call(GpuMethodQueueCreate, nullptr, 0, &queue->kernel, sizeof(queue->kernel)) != KERN_SUCCESS) {
-        delete queue;
-        return nullptr;
+        {
+            std::lock_guard lock(mutex);
+            prune();
+        }
+        if (kernel::call(GpuMethodQueueCreate, nullptr, 0, &queue->kernel, sizeof(queue->kernel)) != KERN_SUCCESS) {
+            delete queue;
+            return nullptr;
+        }
     }
     const VkDeviceQueueCreateInfo info = {.sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueCount = 1};
     std::lock_guard lock(mutex);
@@ -55,6 +61,8 @@ void Jobs::close(Queue *queue) {
     queue->closed = true;
     if (queue->jobs.empty())
         drop(queue);
+    else
+        prune();
 }
 
 void Jobs::drop(Queue *queue) {

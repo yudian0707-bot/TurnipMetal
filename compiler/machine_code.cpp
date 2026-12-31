@@ -85,6 +85,26 @@ bool useDescriptors(nir_builder *b, nir_instr *instruction, void *) {
     }
 }
 
+// Subgroup/quad communication, lane queries, or subgroup barriers must stay aligned with threadsize_base
+// so splitWaves() and hardware wave width never diverge on double-threadsize GPUs (A7XX).
+bool usesSubgroupOps(const nir_shader *shader) {
+    nir_foreach_function_impl(impl, shader) {
+        nir_foreach_block(block, impl) {
+            nir_foreach_instr(instr, block) {
+                if (instr->type != nir_instr_type_intrinsic) continue;
+                const auto *i = nir_instr_as_intrinsic(instr);
+                if (i->intrinsic == nir_intrinsic_load_subgroup_invocation || i->intrinsic == nir_intrinsic_load_subgroup_size ||
+                    nir_intrinsic_has_semantic(i, NIR_INTRINSIC_SUBGROUP))
+                    return true;
+                if (i->intrinsic == nir_intrinsic_barrier &&
+                    (nir_intrinsic_execution_scope(i) == SCOPE_SUBGROUP || nir_intrinsic_memory_scope(i) == SCOPE_SUBGROUP))
+                    return true;
+            }
+        }
+    }
+    return false;
+}
+
 struct Compiled {
     tu_shader *stages[MESA_SHADER_STAGES]{};
     bool failed;
@@ -117,6 +137,11 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
     auto &compiler = state->compiler;
     nir_shader *nir[MESA_SHADER_STAGES]{};
     tu_shader_key keys[MESA_SHADER_STAGES]{};
+    const unsigned most = maxTotalThreads ? std::min(maxTotalThreads, shader::mostThreads) : shader::mostThreads;
+    const unsigned requestedWidth = stage.threadExecutionWidth;
+    const unsigned baseWidth = state->info.threadsize_base;
+    const unsigned doubleWidth = baseWidth * 2;
+    const bool supportsDouble = state->info.props.supports_double_threadsize;
     for (auto *s : shaders) {
         const auto which = s->info.stage;
         nir[which] = s;
@@ -127,27 +152,33 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
             k.dynamic_renderpass = true;
             k.read_only_input_attachments = uint16_t(~BITFIELD_MASK(TU_DYN_INPUT_ATT_OFFSET + MAX_RTS));
         }
-        const bool needsFixedWave = stage.threadExecutionWidth != 0 || [&] {
-            nir_foreach_function_impl(impl, s)
-                nir_foreach_block(block, impl)
-                    nir_foreach_instr(instruction, block)
-                        if (instruction->type == nir_instr_type_intrinsic) {
-                            auto *i = nir_instr_as_intrinsic(instruction);
-                            if (nir_intrinsic_has_semantic(i, NIR_INTRINSIC_SUBGROUP) ||
-                                (i->intrinsic == nir_intrinsic_barrier && nir_intrinsic_execution_scope(i) == SCOPE_SUBGROUP))
-                                return true;
-                        }
-            return false;
-        }();
-        const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo fixedWave = {
-            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
-            .requiredSubgroupSize = state->info.threadsize_base,
-        };
-        tu_shader_key_subgroup_size(&k, false, false, needsFixedWave ? &fixedWave : nullptr, &compiler);
-        const unsigned width = state->info.threadsize_base * (k.real_wavesize == IR3_DOUBLE_ONLY ? 2 : 1);
-        s->info.api_subgroup_size = s->info.min_subgroup_size = s->info.max_subgroup_size = width;
-        if (stage.threadExecutionWidth) splitWaves(s, width, stage.threadExecutionWidth);
-        else stage.threadExecutionWidth = width;
+        if (supportsDouble) {
+            const unsigned fixedWorkgroup = (which == MESA_SHADER_COMPUTE && !s->info.workgroup_size_variable)
+                ? s->info.workgroup_size[0] * s->info.workgroup_size[1] * s->info.workgroup_size[2]
+                : 0;
+            const bool lockSingleWave = requestedWidth || usesSubgroupOps(s) ||
+                (which == MESA_SHADER_COMPUTE && (most % doubleWidth != 0 || (fixedWorkgroup && fixedWorkgroup % doubleWidth != 0)));
+            if (lockSingleWave) {
+                const VkPipelineShaderStageRequiredSubgroupSizeCreateInfo subgroupInfo = {
+                    .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+                    .requiredSubgroupSize = baseWidth,
+                };
+                tu_shader_key_subgroup_size(&k, false, true, &subgroupInfo, &compiler);
+            } else {
+                tu_shader_key_subgroup_size(&k, false, false, nullptr, &compiler);
+            }
+            const unsigned width = baseWidth * (k.real_wavesize == IR3_DOUBLE_ONLY ? 2 : 1);
+            s->info.api_subgroup_size = k.real_wavesize == IR3_SINGLE_OR_DOUBLE ? 0 : width;
+            s->info.min_subgroup_size = width;
+            s->info.max_subgroup_size = k.real_wavesize == IR3_SINGLE_OR_DOUBLE ? doubleWidth : width;
+            if (requestedWidth) splitWaves(s, width, requestedWidth);
+        } else {
+            tu_shader_key_subgroup_size(&k, false, false, nullptr, &compiler);
+            const unsigned width = baseWidth * (k.real_wavesize == IR3_DOUBLE_ONLY ? 2 : 1);
+            s->info.api_subgroup_size = s->info.min_subgroup_size = s->info.max_subgroup_size = width;
+            if (requestedWidth) splitWaves(s, width, requestedWidth);
+            else stage.threadExecutionWidth = width;
+        }
         if (which == MESA_SHADER_COMPUTE) orderThreads(s);
         NIR_PASS(_, s, nir_shader_instructions_pass, useDescriptors, nir_metadata_control_flow, nullptr);
         tu_preprocess_nir(&compiler, s, &k);
@@ -157,7 +188,6 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
     // can name. What does not fit goes to private memory, which is many times slower. So a function that leaves the limit open and does not
     // fit gets the registers it needs, and its limit is the threads that leaves room for. The driver compiles it again for a program that
     // dispatches more all the same.
-    const unsigned most = maxTotalThreads ? std::min(maxTotalThreads, shader::mostThreads) : shader::mostThreads;
     nir_shader *&compute = nir[MESA_SHADER_COMPUTE];
     nir_shader *spare = compute && compute->info.workgroup_size_variable && !maxTotalThreads ? nir_shader_clone(nullptr, compute) : nullptr;
     const uint32_t pushConstantBytes = shader::pushConstantBytes(key.takesCommands || key.amplification > 1);
@@ -171,6 +201,7 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
     ralloc_free(spare);
 
     unsigned written = 0;
+    unsigned actualWidth = requestedWidth;
     for (auto *s : best.stages) {
         if (!s) continue;
         if (!best.failed) {
@@ -183,10 +214,13 @@ unsigned CodeGenerator::generate(std::vector<nir_shader *> shaders, const shader
             stage.codeBytes[written++] = bytes.size;
             code.insert(code.end(), bytes.data, bytes.data + bytes.size);
             blob_finish(&bytes);
+            if (supportsDouble && !requestedWidth && s->variant->info.subgroup_size)
+                actualWidth = actualWidth ? std::min<unsigned>(actualWidth, s->variant->info.subgroup_size) : s->variant->info.subgroup_size;
             if (s->variant->type == MESA_SHADER_COMPUTE)
                 stage.maxTotalThreads = s->variant->has_barrier ? std::min<unsigned>(most, s->variant->info.max_waves * s->variant->info.subgroup_size) : most;
         }
     }
+    if (supportsDouble && !best.failed) stage.threadExecutionWidth = actualWidth ? actualWidth : baseWidth;
     const unsigned accesses = best.failed ? 0 : best.privateAccesses();
     const auto *kernel = best.failed ? nullptr : best.stages[MESA_SHADER_COMPUTE];
     const bool asksTurnip = kernel && kernel->variant->const_state->num_driver_params;

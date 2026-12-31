@@ -80,12 +80,10 @@ uint64_t completed(const Queue *queue) { return kernel::slot(queue->kernel.value
 uint64_t newestFault(const Queue *queue) { return kernel::slot(queue->kernel.fault_slot); }
 
 static bool wait(GpuPoint point, uint32_t slot, uint64_t deadline) {
-    // An interrupt and a thread's wake-up take about 20 us, 480 ticks, so spinning for as long never more than doubles the wait.
-    const uint64_t spin = std::min(deadline, mach_absolute_time() + 480);
-    do {
-        if (kernel::slot(slot) >= point.value)
-            return true;
-    } while (mach_absolute_time() < spin && !kernel::lost());
+    if (kernel::slot(slot) >= point.value)
+        return true;
+    if (kernel::lost() || mach_absolute_time() >= deadline)
+        return kernel::slot(slot) >= point.value;
 
     struct { GpuWait wait; GpuPoint point; } request = {{.deadline = deadline, .count = 1}, point};
     // A signal to the thread ends the call early.

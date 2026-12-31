@@ -31,8 +31,20 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 // A screen of RGBA16F is 65 MB, and a pass that renders outside tile memory has the kernel find and clear that.
-constexpr size_t memorylessKept = 4;
+// Keep unbacked virtual addresses separate from backed allocations; memorylessBackedBudget caps idle pooled backed memory.
+constexpr size_t memorylessVirtualKept = 16;
+constexpr size_t memorylessBackedMaxCount = 8;
+constexpr uint64_t memorylessBackedBudget = 96ull << 20;
 constexpr std::chrono::seconds keptIdle(2);
+
+constexpr uint64_t memorylessCharge(uint64_t bytes) {
+    return (bytes + adreno::pageBytes - 1) & ~(uint64_t(adreno::pageBytes) - 1);
+}
+
+struct Idle {
+    AdrenoMemory *memory;
+    Clock::time_point since;
+};
 
 constexpr uint64_t isSpecial = uint64_t(1) << 63;      // in an MTLResourceID, where shaders do not look
 
@@ -72,6 +84,19 @@ void startThread(const char *name, std::function<void()> run) {
     pthread_attr_destroy(&attributes);
 }
 
+static auto findMemoryless(std::vector<Idle> &pool, MTLSizeAndAlign size) {
+    const uint64_t slack = std::max<uint64_t>(size.size / 4, 64ull << 10);
+    auto best = pool.end();
+    for (auto one = pool.begin(); one != pool.end(); ++one) {
+        const adreno::Allocation &alloc = one->memory->_allocation;
+        if (alloc.bytes >= size.size && alloc.bytes - size.size <= slack &&
+            (!size.align || alloc.address % size.align == 0) &&
+            (best == pool.end() || alloc.bytes < best->memory->_allocation.bytes))
+            best = one;
+    }
+    return best;
+}
+
 @implementation AdrenoDevice {
     MTLCompiler *_compiler, *_openGLCompiler;
     std::once_flag _openGL;
@@ -85,11 +110,9 @@ void startThread(const char *name, std::function<void()> run) {
     adreno::Queue *_queue;                             // for work of the driver's own
     std::mutex _queueLock;
 
-    struct Idle {
-        AdrenoMemory *memory;
-        Clock::time_point since;
-    };
-    std::vector<Idle> _memoryless;                     // that no texture has, oldest first
+    std::vector<Idle> _memorylessVirtual;              // unbacked virtual addresses, oldest first
+    std::vector<Idle> _memorylessBacked;               // backed allocations under memorylessBackedBudget, oldest first
+    uint64_t _memorylessBackedBytes;
     std::mutex _memorylessLock;
     std::atomic<bool> _trimming;
     dispatch_source_t _pressure;
@@ -155,31 +178,57 @@ void startThread(const char *name, std::function<void()> run) {
     @synchronized(_specialTextures) { return [_specialTextures objectForKey:@(uint32_t(resource._impl))]; }
 }
 
-- (AdrenoMemory *)takeMemoryless:(MTLSizeAndAlign)size {
+- (AdrenoMemory *)takeMemoryless:(MTLSizeAndAlign)size preferPages:(bool)preferPages {
+    if (!size.size) return nil;
     {
         std::lock_guard lock(_memorylessLock);
-        auto best = _memoryless.end();
-        for (auto one = _memoryless.begin(); one != _memoryless.end(); ++one) {
-            const uint64_t bytes = one->memory->_allocation.bytes;
-            if (bytes >= size.size && bytes <= 2 * size.size && (best == _memoryless.end() || bytes < best->memory->_allocation.bytes)) best = one;
-        }
-        if (best != _memoryless.end()) {
-            AdrenoMemory *memory = best->memory;
-            _memoryless.erase(best);
+        auto takeBacked = [&]() -> AdrenoMemory * {
+            if (auto best = findMemoryless(_memorylessBacked, size); best != _memorylessBacked.end()) {
+                AdrenoMemory *memory = best->memory;
+                _memorylessBackedBytes -= memorylessCharge(memory->_allocation.bytes);
+                _memorylessBacked.erase(best);
+                return memory;
+            }
+            return nil;
+        };
+        auto takeVirtual = [&]() -> AdrenoMemory * {
+            if (auto best = findMemoryless(_memorylessVirtual, size); best != _memorylessVirtual.end()) {
+                AdrenoMemory *memory = best->memory;
+                _memorylessVirtual.erase(best);
+                return memory;
+            }
+            return nil;
+        };
+        if (AdrenoMemory *memory = preferPages ? (takeBacked() ?: takeVirtual()) : (takeVirtual() ?: takeBacked()))
             return memory;
-        }
     }
     return [AdrenoMemory allocate:size.size alignment:size.align options:MTLResourceStorageModeMemoryless tracked:true device:self];
 }
 
 - (void)giveMemoryless:(AdrenoMemory *)memory {
+    if (!memory) return;
+    const adreno::LazyState state = adreno::lazyState(memory->_allocation);
+    if (state == adreno::LazyState::Failed) return;
     std::vector<Idle> old;                             // freed without the lock
     {
         std::lock_guard lock(_memorylessLock);
-        _memoryless.push_back({memory, Clock::now()});
-        if (_memoryless.size() > memorylessKept) {
-            old.push_back(_memoryless.front());
-            _memoryless.erase(_memoryless.begin());
+        if (state == adreno::LazyState::Backed) {
+            const uint64_t charge = memorylessCharge(memory->_allocation.bytes);
+            if (charge > memorylessBackedBudget) return;
+            _memorylessBacked.push_back({memory, Clock::now()});
+            _memorylessBackedBytes += charge;
+            while (_memorylessBacked.size() > memorylessBackedMaxCount || _memorylessBackedBytes > memorylessBackedBudget) {
+                const Idle &evicted = _memorylessBacked.front();
+                _memorylessBackedBytes -= memorylessCharge(evicted.memory->_allocation.bytes);
+                old.push_back(evicted);
+                _memorylessBacked.erase(_memorylessBacked.begin());
+            }
+        } else {
+            _memorylessVirtual.push_back({memory, Clock::now()});
+            while (_memorylessVirtual.size() > memorylessVirtualKept) {
+                old.push_back(_memorylessVirtual.front());
+                _memorylessVirtual.erase(_memorylessVirtual.begin());
+            }
         }
     }
     [self trimLater];
@@ -191,10 +240,18 @@ void startThread(const char *name, std::function<void()> run) {
     bool more;
     {
         std::lock_guard lock(_memorylessLock);
-        const auto kept = std::ranges::find_if(_memoryless, [latest = Clock::now() - age](const Idle &one) { return one.since > latest; });
-        old.assign(_memoryless.begin(), kept);
-        _memoryless.erase(_memoryless.begin(), kept);
-        more = !_memoryless.empty();
+        const Clock::time_point latest = Clock::now() - age;
+        auto sweep = [&](std::vector<Idle> &pool, uint64_t *total) {
+            const auto kept = std::ranges::find_if(pool, [latest](const Idle &one) { return one.since > latest; });
+            if (total)
+                for (auto it = pool.begin(); it != kept; ++it)
+                    *total -= memorylessCharge(it->memory->_allocation.bytes);
+            old.insert(old.end(), pool.begin(), kept);
+            pool.erase(pool.begin(), kept);
+        };
+        sweep(_memorylessBacked, &_memorylessBackedBytes);
+        sweep(_memorylessVirtual, nullptr);
+        more = !_memorylessBacked.empty() || !_memorylessVirtual.empty();
     }
     return adreno::trim(_gpu, age) || more;
 }

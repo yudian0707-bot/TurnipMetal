@@ -123,6 +123,71 @@ CASE("copy.between-textures") {
                 require(some[i] == moved, @"slices and levels: slice %lu, level %lu, texel %u is %#x, not %#x", slice, level, i, some[i], moved);
             }
         }
+
+    // Whole-texture copies match mipmap levels by height and depth as well as width.
+    MTLTextureDescriptor *tallDescriptor = textureDescriptor(MTLPixelFormatRGBA8Uint, 4, 16);
+    tallDescriptor.mipmapLevelCount = 5;
+    MTLTextureDescriptor *smallDescriptor = textureDescriptor(MTLPixelFormatRGBA8Uint, 1, 2);
+    smallDescriptor.mipmapLevelCount = 2;
+    id<MTLTexture> tall = texture(tallDescriptor), small = texture(smallDescriptor);
+    for (NSUInteger level = 0; level < 5; level++) {
+        NSUInteger w = MAX(4u >> level, 1), h = MAX(16u >> level, 1);
+        std::vector<uint32_t> data(w * h);
+        for (size_t i = 0; i < data.size(); i++) data[i] = uint32_t(level << 16 | i);
+        fill(tall, data.data(), 4, level);
+    }
+    for (NSUInteger level = 0; level < 2; level++) {
+        std::vector<uint32_t> blank(MAX(2u >> level, 1), ~0u);
+        fill(small, blank.data(), 4, level);
+    }
+    blit(^(id<MTLBlitCommandEncoder> encoder) { [encoder copyFromTexture:tall toTexture:small]; });
+    for (NSUInteger level = 0; level < 2; level++) {
+        std::vector<uint32_t> got = read<uint32_t>(small, level);
+        for (uint32_t i = 0; i < got.size(); i++) {
+            uint32_t want = uint32_t((level + 3) << 16 | i);
+            require(got[i] == want, @"tall to small: level %lu, texel %u is %#x, not %#x", level, i, got[i], want);
+        }
+    }
+    for (NSUInteger level = 0; level < 5; level++) {
+        std::vector<uint32_t> blank(MAX(4u >> level, 1) * MAX(16u >> level, 1), ~0u);
+        fill(tall, blank.data(), 4, level);
+    }
+    blit(^(id<MTLBlitCommandEncoder> encoder) { [encoder copyFromTexture:small toTexture:tall]; });
+    for (NSUInteger level = 0; level < 5; level++) {
+        std::vector<uint32_t> got = read<uint32_t>(tall, level);
+        for (uint32_t i = 0; i < got.size(); i++) {
+            uint32_t want = level >= 3 ? uint32_t(level << 16 | i) : ~0u;
+            require(got[i] == want, @"small to tall: level %lu, texel %u is %#x, not %#x", level, i, got[i], want);
+        }
+    }
+
+    MTLTextureDescriptor *deepDescriptor = textureDescriptor(MTLPixelFormatRGBA8Uint, 2, 4);
+    deepDescriptor.textureType = MTLTextureType3D;
+    deepDescriptor.depth = 16;
+    deepDescriptor.mipmapLevelCount = 5;
+    deepDescriptor.storageMode = MTLStorageModeShared;
+    MTLTextureDescriptor *shallowDescriptor = textureDescriptor(MTLPixelFormatRGBA8Uint, 1, 1);
+    shallowDescriptor.textureType = MTLTextureType3D;
+    shallowDescriptor.depth = 4;
+    shallowDescriptor.mipmapLevelCount = 3;
+    shallowDescriptor.storageMode = MTLStorageModeShared;
+    id<MTLTexture> deep = texture(deepDescriptor), shallow = texture(shallowDescriptor);
+    for (NSUInteger level = 0; level < 5; level++) {
+        NSUInteger w = MAX(2u >> level, 1), h = MAX(4u >> level, 1), d = MAX(16u >> level, 1);
+        std::vector<uint32_t> data(w * h * d);
+        for (size_t i = 0; i < data.size(); i++) data[i] = uint32_t(0x50000000u | level << 16 | i);
+        [deep replaceRegion:MTLRegionMake3D(0, 0, 0, w, h, d) mipmapLevel:level slice:0 withBytes:data.data() bytesPerRow:w * 4 bytesPerImage:w * h * 4];
+    }
+    blit(^(id<MTLBlitCommandEncoder> encoder) { [encoder copyFromTexture:deep toTexture:shallow]; });
+    for (NSUInteger level = 0; level < 3; level++) {
+        NSUInteger d = MAX(4u >> level, 1);
+        std::vector<uint32_t> got(d, ~0u);
+        [shallow getBytes:got.data() bytesPerRow:4 bytesPerImage:4 fromRegion:MTLRegionMake3D(0, 0, 0, 1, 1, d) mipmapLevel:level slice:0];
+        for (uint32_t i = 0; i < d; i++) {
+            uint32_t want = uint32_t(0x50000000u | (level + 2) << 16 | i);
+            require(got[i] == want, @"deep to shallow: level %lu, texel %u is %#x, not %#x", level, i, got[i], want);
+        }
+    }
 }
 
 CASE("copy.mipmaps") {

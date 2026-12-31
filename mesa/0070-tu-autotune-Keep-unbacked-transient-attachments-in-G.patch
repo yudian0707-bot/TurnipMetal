@@ -1,0 +1,110 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: stmtc233 <stmtc233@163.com>
+Date: Thu, 31 Dec 2026 15:40:44 +0800
+Subject: [PATCH] tu/autotune: Keep unbacked transient attachments in GMEM
+
+---
+ src/freedreno/vulkan/tu_autotune.cc   | 35 +++++++++++++++++++++++++++
+ src/freedreno/vulkan/tu_cmd_buffer.cc |  4 +--
+ src/freedreno/vulkan/tu_device.cc     | 10 ++------
+ 3 files changed, 39 insertions(+), 10 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_autotune.cc b/src/freedreno/vulkan/tu_autotune.cc
+index 351259f..e86dbfa 100644
+--- a/src/freedreno/vulkan/tu_autotune.cc
++++ b/src/freedreno/vulkan/tu_autotune.cc
+@@ -1868,6 +1868,20 @@ tu_autotune::cmd_buf_ctx::generate_rp_key(const struct tu_render_pass *pass,
+    return key;
+ }
+ 
++static bool
++tu_image_is_unbacked_lazy(const struct tu_image *image)
++{
++   if (!image || (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT))
++      return false;
++   struct tu_device_memory *mem = image->mem;
++   if (!mem || !mem->lazy)
++      return false;
++   mtx_lock(&mem->lazy_mutex);
++   const bool unbacked = !mem->lazy_initialized && !mem->bo;
++   mtx_unlock(&mem->lazy_mutex);
++   return unbacked;
++}
++
+ tu_autotune::render_mode
+ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx, rp_key_opt key_opt)
+ {
+@@ -1919,6 +1933,27 @@ tu_autotune::get_optimal_mode(struct tu_cmd_buffer *cmd_buffer, rp_ctx_t *rp_ctx
+          return forced("Multisampled attachment without a store", render_mode::GMEM);
+    }
+ 
++   /* An unbacked transient (memoryless) attachment that neither loads nor stores, and is not backed for LRZ,
++    * avoids allocating physical backing pages for that image in GMEM, whereas SYSMEM synchronously allocates,
++    * zeroes, and maps backing memory on the CPU and streams it through DRAM on the GPU.
++    */
++   if (cmd_state->attachments) {
++      const uint32_t att_count = MIN2(pass->attachment_count, framebuffer->attachment_count);
++      for (uint32_t i = 0; i < att_count; i++) {
++         const struct tu_render_pass_attachment *att = &pass->attachments[i];
++         const struct tu_image_view *iview = cmd_state->attachments[i];
++         if (!iview || att->load || att->load_stencil || att->store || att->store_stencil)
++            continue;
++         const bool primary_saved =
++            iview != cmd_state->lrz.image_view && tu_image_is_unbacked_lazy(iview->image);
++         const bool stencil_saved =
++            iview->stencil_image && iview->stencil_image != iview->image &&
++            tu_image_is_unbacked_lazy(iview->stencil_image);
++         if (primary_saved || stencil_saved)
++            return forced("Unbacked transient attachment stays in GMEM", render_mode::GMEM);
++      }
++   }
++
+    /* SYSMEM is always a safe default mode when we can't fully engage the autotuner. From testing, we know that for an
+     * incorrect decision towards SYSMEM tends to be far less impactful than an incorrect decision towards GMEM, which
+     * can cause significant performance issues.
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 5acc458..9c81fe0 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -4171,8 +4171,8 @@ tu6_tile_render_end(struct tu_cmd_buffer *cmd, struct tu_cs *cs,
+ static VkResult
+ tu_allocate_transient_image(struct tu_cmd_buffer *cmd, struct tu_image *image)
+ {
+-   if ((image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
+-       image->mem->bo)
++   if (!image || (image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) ||
++       !image->mem || !image->mem->lazy)
+       return VK_SUCCESS;
+ 
+    return tu_allocate_lazy_memory(cmd->device, image->mem);
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 6d96f8a..6ac783a 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -3921,13 +3921,6 @@ tu_allocate_lazy_memory(struct tu_device *dev,
+ {
+    assert(mem->lazy);
+ 
+-   if (mem->lazy_initialized) {
+-      if (mem->bo)
+-         return VK_SUCCESS;
+-      else
+-         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+-   }
+-
+    VkResult result = VK_SUCCESS;
+    mtx_lock(&mem->lazy_mutex);
+    if (!mem->lazy_initialized) {
+@@ -3951,10 +3944,11 @@ tu_allocate_lazy_memory(struct tu_device *dev,
+          }
+       }
+    }
++   const bool ok = mem->bo != NULL;
+    mtx_unlock(&mem->lazy_mutex);
+ 
+    /* Fail if another thread won the race and failed to allocate a BO */
+-   if (result == VK_SUCCESS && !mem->bo) {
++   if (result == VK_SUCCESS && !ok) {
+       return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+    }
+ 

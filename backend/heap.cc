@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include <algorithm>
 #include <bit>
+#include <cmath>
 #include "device.h"
 #include "util/hash_table.h"
 
@@ -141,7 +142,16 @@ static bool writeSampler(Device *d, const shader::SamplerState &s, void *to) {
     return true;
 }
 
-uint32_t reserveSampler(Device *d, const shader::SamplerState &wanted) {
+static shader::SamplerState canonicalSampler(shader::SamplerState state) {
+    const auto clean = [](float value) { return std::isnan(value) || value == 0 ? 0.0f : value; };
+    state.lodMin = clean(state.lodMin);
+    state.lodMax = clean(state.lodMax);
+    state.lodBias = clean(state.lodBias);
+    return state;
+}
+
+uint32_t reserveSampler(Device *d, const shader::SamplerState &given) {
+    const shader::SamplerState wanted = canonicalSampler(given);
     Heap &heap = state(d).heap;
     std::lock_guard lock(heap.mutex);
     if (auto found = heap.samplers.find(wanted); found != heap.samplers.end()) {
@@ -190,12 +200,13 @@ void writeTexture(Device *d, uint32_t slot, VkImageView sampled, std::span<const
 }
 
 void copyTexture(Device *d, TextureSlots from, TextureSlots to, uint32_t writableLevels) {
+    if (from.first == to.first && from.apart == to.apart) return;
     Heap &heap = state(d).heap;
     std::lock_guard lock(heap.mutex);
-    memcpy(descriptor(heap, to.first), descriptor(heap, from.first), shader::heapSlotBytes);
+    memmove(descriptor(heap, to.first), descriptor(heap, from.first), shader::heapSlotBytes);
     for (uint32_t level = 0; level < writableLevels; level++)
-        memcpy(descriptor(heap, shader::writableSlot(to.first, level, to.apart)),
-               descriptor(heap, shader::writableSlot(from.first, level, from.apart)), shader::heapSlotBytes);
+        memmove(descriptor(heap, shader::writableSlot(to.first, level, to.apart)),
+                descriptor(heap, shader::writableSlot(from.first, level, from.apart)), shader::heapSlotBytes);
 }
 
 void writeTexelBuffer(Device *d, uint32_t slot, uint64_t address, VkDeviceSize bytes, VkFormat format) {

@@ -430,6 +430,44 @@ CASE("texture.cpu-regions") {
         uint32_t got = texels[(volume ? 24 * 20 : 0) + 4 * 24 + 6];
         expect(got == want, @"%s: the GPU sees %#x, not %#x", volume ? "3D" : "2D array", got, want);
     }
+
+    // Strides not divisible by texel or row size, and a non-zero bytesPerImage ignored on single-plane regions.
+    struct {
+        bool volume;
+        NSUInteger row, plane;
+        const char *name;
+    } const oddStrides[] = {
+        {false, 54, 17, "2D unaligned row"},
+        {false, 80, 16, "2D small bytesPerImage"},
+        {true, 80, 80 * 9 + 4, "3D unaligned image"},
+    };
+    for (const auto &one : oddStrides) {
+        MTLTextureDescriptor *descriptor = textureDescriptor(MTLPixelFormatRG16Uint, 24, 20);
+        descriptor.storageMode = MTLStorageModeShared;
+        descriptor.textureType = one.volume ? MTLTextureType3D : MTLTextureType2D;
+        if (one.volume) descriptor.depth = 4;
+        id<MTLTexture> image = texture(descriptor);
+        constexpr NSUInteger width = 13, height = 7;
+        const NSUInteger depth = one.volume ? 2 : 1, total = one.volume ? one.plane * depth : one.row * height;
+        std::vector<uint8_t> in(total), out(total, 0xee);
+        for (size_t i = 0; i < in.size(); i++) in[i] = uint8_t(i * 11 + 3);
+        MTLRegion region = MTLRegionMake3D(3, 2, one.volume ? 1 : 0, width, height, depth);
+        [image replaceRegion:region mipmapLevel:0 slice:0 withBytes:in.data() bytesPerRow:one.row bytesPerImage:one.plane];
+        [image getBytes:out.data() bytesPerRow:one.row bytesPerImage:one.plane fromRegion:region mipmapLevel:0 slice:0];
+        int wrong = 0;
+        for (size_t i = 0; i < out.size(); i++) {
+            size_t inPlane = one.volume ? i % one.plane : i;
+            size_t x = inPlane % one.row, y = inPlane / one.row;
+            bool covered = x < width * 4 && y < height;
+            wrong += out[i] != (covered ? in[i] : 0xee);
+        }
+        expect(!wrong, @"%s: %d bytes are wrong", one.name, wrong);
+        std::vector<uint32_t> texels = read<uint32_t>(image, 0, 0);
+        uint32_t want;
+        memcpy(&want, &in[(one.volume ? one.plane : 0) + one.row + 4], 4);
+        uint32_t got = texels[(one.volume ? 2 * 24 * 20 : 0) + 3 * 24 + 4];
+        expect(got == want, @"%s: the GPU sees %#x, not %#x", one.name, got, want);
+    }
 }
 
 CASE("texture.cpu-extended-range") {

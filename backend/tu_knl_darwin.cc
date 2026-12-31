@@ -43,12 +43,14 @@ kern_return_t tu_darwin_create(struct tu_device *dev, const GpuBoCreate &request
 
 // Memoryless memory is an address until a pass renders to it outside tile memory; then the same object gets pages.
 static VkResult back(struct tu_device *dev, const struct tu_bo *address, struct tu_bo **out) {
-    GpuBoState state = {.handle = tu_darwin_handle(address), .state = GpuBoKeep};
-    if (kernel::call(GpuMethodBoState, state, &state))
-        return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
     auto *bo = static_cast<struct tu_bo *>(vk_alloc(&dev->vk.alloc, sizeof(struct tu_bo), 8, VK_SYSTEM_ALLOCATION_SCOPE_DEVICE));
     if (!bo)
         return vk_error(dev, VK_ERROR_OUT_OF_HOST_MEMORY);
+    GpuBoState state = {.handle = tu_darwin_handle(address), .state = GpuBoKeep};
+    if (kernel::call(GpuMethodBoState, state, &state)) {
+        vk_free(&dev->vk.alloc, bo);
+        return vk_error(dev, VK_ERROR_OUT_OF_DEVICE_MEMORY);
+    }
     *bo = *address;
     bo->lazy = true;
     *out = bo;
@@ -61,7 +63,7 @@ static VkResult bo_init(struct tu_device *dev, struct vk_object_base *base, stru
         return back(dev, lazy->kgsl.virtual_bo, out);
     uint32_t wanted = 0;
     if (!(property & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-        wanted |= GpuBoNoCpu;
+        wanted |= GpuBoNoCpu | (kernel::info().flags & GpuInfoCached ? GpuBoCached : 0);
     if (property & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
         wanted |= GpuBoCached;
     if (flags & TU_BO_ALLOC_GPU_READ_ONLY)
@@ -83,8 +85,8 @@ static void bo_finish(struct tu_device *dev, struct tu_bo *bo) {
 
 static VkResult sparse_vma_init(struct tu_device *dev, struct vk_object_base *base, struct tu_sparse_vma *vma, uint64_t *iova,
                                 enum tu_sparse_vma_flags, uint64_t size, uint64_t, uint64_t) {
-    VkResult result = create(dev, base, {.bytes = size, .source = GpuBoNew, .flags = GpuBoNoCpu | GpuBoUnbacked}, "memoryless",
-                             &vma->kgsl.virtual_bo);
+    const uint32_t flags = GpuBoNoCpu | GpuBoUnbacked | (kernel::info().flags & GpuInfoCached ? GpuBoCached : 0);
+    VkResult result = create(dev, base, {.bytes = size, .source = GpuBoNew, .flags = flags}, "memoryless", &vma->kgsl.virtual_bo);
     if (result == VK_SUCCESS)
         *iova = vma->kgsl.virtual_bo->iova;
     return result;

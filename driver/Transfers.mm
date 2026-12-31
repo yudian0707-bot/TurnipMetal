@@ -202,9 +202,11 @@ bool Transfers::copy(const Place &source, const Place &destination, NSUInteger s
 // From the first level of each that has the size of the other's first.
 bool Transfers::copy(AdrenoTexture *source, AdrenoTexture *destination) {
     const TextureShape &from = source->_shape, &to = destination->_shape;
+    const auto larger = [](MTLSize a, MTLSize b) { return a.width > b.width || a.height > b.height || a.depth > b.depth; };
+    const MTLSize fromFirst = from.sizeOfLevel(0), toFirst = to.sizeOfLevel(0);
     NSUInteger sourceLevel = 0, destinationLevel = 0;
-    while (sourceLevel + 1 < from.levels && from.sizeOfLevel(sourceLevel).width > to.width) sourceLevel++;
-    while (destinationLevel + 1 < to.levels && to.sizeOfLevel(destinationLevel).width > from.width) destinationLevel++;
+    while (sourceLevel + 1 < from.levels && larger(from.sizeOfLevel(sourceLevel), toFirst)) sourceLevel++;
+    while (destinationLevel + 1 < to.levels && larger(to.sizeOfLevel(destinationLevel), fromFirst)) destinationLevel++;
     return copy({source, 0, sourceLevel, {}}, {destination, 0, destinationLevel, {}}, std::min(from.slices(), to.slices()),
                 std::min(from.levels - sourceLevel, to.levels - destinationLevel));
 }

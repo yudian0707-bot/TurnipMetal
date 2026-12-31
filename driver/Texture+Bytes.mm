@@ -99,9 +99,10 @@ uint32_t tenBit(uint32_t texel) {
     const VkOffset3D offset = {int32_t(region.origin.x), int32_t(region.origin.y), int32_t(region.origin.z)};
     const VkExtent3D extent = {uint32_t(region.size.width), uint32_t(region.size.height), uint32_t(region.size.depth)};
     const VkDevice device = _device->_gpu->handle;
-    if (_hostTransfer) {
+    const NSUInteger imageBytes = region.size.depth == 1 ? 0 : bytesPerImage;
+    if (_hostTransfer && bytesPerRow % info.blockBytes == 0 && imageBytes % bytesPerRow == 0) {
         const uint32_t rowTexels = uint32_t(bytesPerRow / info.blockBytes * info.blockWidth);
-        const uint32_t imageRows = bytesPerImage ? uint32_t(bytesPerImage / bytesPerRow * info.blockHeight) : 0;
+        const uint32_t imageRows = imageBytes ? uint32_t(imageBytes / bytesPerRow * info.blockHeight) : 0;
         if (toTexture) {
             const VkMemoryToImageCopy part = {
                 .sType = VK_STRUCTURE_TYPE_MEMORY_TO_IMAGE_COPY,
